@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::async_sink::{AsyncAuditSink, BackpressurePolicy};
 use crate::crypto::{EncryptionKey, SigningKey, VerifyingKey, same};
-use crate::domain::{AuditEvent, AuditSeverity, ChainAnchor, SignedAuditEntry};
+use crate::domain::{AuditEvent, AuditSeverity, ChainAnchor, SignedAuditEntry, seq_after};
 use crate::error::ScoreError;
 use crate::id::{KeyId, LogId, TraceId};
 use crate::retention::{RetentionPolicy, RetentionReport, execute_retention_with_keys};
@@ -533,7 +533,7 @@ impl ScoreLogger {
             .tip
             .lock()
             .map_err(|_| ScoreError::Storage("logger tip lock poisoned".to_owned()))?;
-        let next_seq = tip_guard.0.saturating_add(1);
+        let next_seq = seq_after(tip_guard.0)?;
         let prev_hash = tip_guard.1;
         // Timestamps never decrease along the chain, so a clock set back cannot place an entry
         // before its predecessor (retention orders and expires the archive by these timestamps).

@@ -284,8 +284,14 @@ impl AuditEvent {
         let mut attributes = BTreeMap::new();
         for _ in 0..count {
             let k = dec.read_str()?.to_owned();
-            let v = dec.read_str()?.to_owned();
-            attributes.insert(k, v);
+            // Ascending keys only: any other order, or a repeated key, was not written by Score.
+            if attributes
+                .last_key_value()
+                .is_some_and(|(last, _)| *last >= k)
+            {
+                return Err(ScoreError::InvalidEncoding);
+            }
+            attributes.insert(k, dec.read_str()?.to_owned());
         }
         dec.exit_array();
         let trace_id = read_opt_id16(&mut dec)?.map(TraceId::from_bytes);
@@ -886,7 +892,7 @@ impl AuditBundle {
                 ))
             })?;
             entry.verify(&vk)?;
-            expected_seq = expected_seq.saturating_add(1);
+            expected_seq = seq_after(entry.seq)?;
             expected_prev = entry.entry_hash;
         }
         if !same(&self.compute_hash()?, &self.bundle_hash) {
@@ -902,22 +908,33 @@ impl AuditBundle {
     }
 }
 
+/// The sequence number that follows `seq`. No entry may use the last possible number.
+pub(crate) fn seq_after(seq: u64) -> Result<u64, ScoreError> {
+    seq.checked_add(1).ok_or_else(|| {
+        ScoreError::ChainIntegrityViolation("the sequence number is out of range".to_owned())
+    })
+}
+
+/// Follows verified `pruned_ranges` from `expected_seq` towards `target_seq`. Every step moves
+/// forward, so this always ends.
 fn bridge_pruned(
     expected_seq: &mut u64,
     expected_prev: &mut [u8; 32],
     target_seq: u64,
     pruned_ranges: &[PrunedRangeSummary],
-) {
+) -> Result<(), ScoreError> {
     while *expected_seq < target_seq {
-        let Some(bridge) = pruned_ranges
-            .iter()
-            .find(|p| p.from_seq == *expected_seq && same(&p.prev_hash, expected_prev))
-        else {
-            return;
+        let Some(bridge) = pruned_ranges.iter().find(|p| {
+            p.from_seq == *expected_seq
+                && p.to_seq >= p.from_seq
+                && same(&p.prev_hash, expected_prev)
+        }) else {
+            return Ok(());
         };
-        *expected_seq = bridge.to_seq.saturating_add(1);
+        *expected_seq = seq_after(bridge.to_seq)?;
         *expected_prev = bridge.end_hash;
     }
+    Ok(())
 }
 
 /// Verifies that already verified cold `bundles` (ordered by `from_seq`) form one unbroken
@@ -951,14 +968,14 @@ pub fn verify_bundle_continuity(
             &mut expected_prev,
             bundle.from_seq,
             pruned_ranges,
-        );
+        )?;
         if bundle.from_seq != expected_seq || !same(&bundle.prev_hash, &expected_prev) {
             return Err(ScoreError::ChainIntegrityViolation(format!(
                 "cold bundle chain broken at seq {expected_seq} (next bundle starts at {})",
                 bundle.from_seq
             )));
         }
-        expected_seq = bundle.to_seq.saturating_add(1);
+        expected_seq = seq_after(bundle.to_seq)?;
         expected_prev = bundle.end_hash;
     }
     if let Some(cp) = tail {
@@ -966,13 +983,13 @@ pub fn verify_bundle_continuity(
             ScoreError::ChainIntegrityViolation("unknown checkpoint signing key".to_owned())
         })?;
         cp.verify(&vk)?;
-        let after_checkpoint = cp.end_seq.saturating_add(1);
+        let after_checkpoint = seq_after(cp.end_seq)?;
         bridge_pruned(
             &mut expected_seq,
             &mut expected_prev,
             after_checkpoint,
             pruned_ranges,
-        );
+        )?;
         if expected_seq < after_checkpoint
             || (expected_seq == after_checkpoint && !same(&expected_prev, &cp.end_hash))
         {
@@ -1048,7 +1065,7 @@ pub fn verify_audit_chain(
             ScoreError::ChainIntegrityViolation("unknown checkpoint signing key".to_owned())
         })?;
         cp.verify(&cp_vk)?;
-        (cp.end_seq + 1, cp.end_hash)
+        (seq_after(cp.end_seq)?, cp.end_hash)
     } else {
         (1, [0u8; 32])
     };
@@ -1069,20 +1086,18 @@ pub fn verify_audit_chain(
             )));
         }
         // Bridge any legitimately signed thinned range immediately preceding `entry.seq`.
-        while entry.seq > expected_seq {
-            let Some(bridge) = pruned_ranges
-                .iter()
-                .find(|p| p.from_seq == expected_seq && same(&p.prev_hash, &expected_prev_hash))
-            else {
-                return Err(ScoreError::ChainIntegrityViolation(format!(
-                    "missing audit entry at seq {expected_seq} (found {})",
-                    entry.seq
-                )));
-            };
-            expected_seq = bridge.to_seq + 1;
-            expected_prev_hash = bridge.end_hash;
+        bridge_pruned(
+            &mut expected_seq,
+            &mut expected_prev_hash,
+            entry.seq,
+            pruned_ranges,
+        )?;
+        if entry.seq > expected_seq {
+            return Err(ScoreError::ChainIntegrityViolation(format!(
+                "missing audit entry at seq {expected_seq} (found {})",
+                entry.seq
+            )));
         }
-
         if entry.seq != expected_seq {
             return Err(ScoreError::ChainIntegrityViolation(format!(
                 "expected seq {expected_seq}, got {}",
@@ -1103,7 +1118,7 @@ pub fn verify_audit_chain(
         })?;
         entry.verify(&vk)?;
 
-        expected_seq = entry.seq + 1;
+        expected_seq = seq_after(entry.seq)?;
         expected_prev_hash = entry.entry_hash;
     }
 
@@ -1258,5 +1273,119 @@ fn read_opt_str(dec: &mut WireDecoder<'_>) -> Result<Option<String>, ScoreError>
         Ok(Some(dec.read_str()?.to_owned()))
     } else {
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LOG: LogId = LogId::from_bytes([1; 32]);
+
+    fn signer() -> SigningKey {
+        SigningKey::from_seed([1; 32])
+    }
+
+    fn resolve(id: KeyId) -> Option<VerifyingKey> {
+        let key = signer().verifying_key();
+        (id == key.key_id()).then_some(key)
+    }
+
+    fn entry(seq: u64, prev_hash: [u8; 32]) -> Result<SignedAuditEntry, ScoreError> {
+        let event = AuditEvent::new(AuditSeverity::Info, "a").with_attr("k", "v");
+        SignedAuditEntry::create(seq, LOG, 1, prev_hash, &event, None, &signer())
+    }
+
+    fn pruned(from_seq: u64, to_seq: u64) -> Result<PrunedRangeSummary, ScoreError> {
+        let mut summary = PrunedRangeSummary {
+            log_id: LOG,
+            from_seq,
+            to_seq,
+            prev_hash: [2; 32],
+            end_hash: [2; 32],
+            entry_count: 1,
+            bundle_hash: [0; 32],
+            pruned_at_ms: 1,
+            signer_key_id: signer().verifying_key().key_id(),
+            signature: [0; 64],
+        };
+        let digest = compute_pruned_digest(
+            LOG,
+            from_seq,
+            to_seq,
+            &summary.prev_hash,
+            &summary.end_hash,
+            1,
+            &summary.bundle_hash,
+            1,
+            summary.signer_key_id,
+        )?;
+        summary.signature = signer().sign(&digest);
+        Ok(summary)
+    }
+
+    #[test]
+    fn the_last_sequence_number_is_refused() -> Result<(), ScoreError> {
+        let checkpoint = |seq| AuditCheckpoint::sign(LOG, seq, [2; 32], 1, None, &signer());
+        let last = entry(u64::MAX, [2; 32])?;
+        let before_last = checkpoint(u64::MAX - 1)?;
+        assert!(verify_audit_chain(&[], Some(&before_last), &[], resolve).is_ok());
+        assert!(verify_audit_chain(&[], Some(&checkpoint(u64::MAX)?), &[], resolve).is_err());
+        let entries = [last.clone()];
+        assert!(verify_audit_chain(&entries, Some(&before_last), &[], resolve).is_err());
+
+        let repeated = entry(u64::MAX, last.entry_hash)?;
+        let bundle = AuditBundle::seal_window(vec![last, repeated], &signer())?;
+        assert!(bundle.verify_with(resolve).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_pruned_range_never_leads_backwards() -> Result<(), ScoreError> {
+        let anchor = AuditCheckpoint::sign(LOG, 4, [2; 32], 1, None, &signer())?;
+        let entries = [entry(9, [2; 32])?];
+        let verify = |ranges: &[PrunedRangeSummary]| {
+            verify_audit_chain(&entries, Some(&anchor), ranges, resolve)
+        };
+        assert_eq!(verify(&[pruned(5, 8)?])?.tip_seq, 9);
+        assert!(verify(&[pruned(5, 4)?]).is_err());
+        assert!(verify(&[pruned(5, 7)?]).is_err());
+        assert!(verify(&[pruned(5, u64::MAX)?]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn attributes_decode_only_as_they_were_written() -> Result<(), ScoreError> {
+        let event = AuditEvent::new(AuditSeverity::Info, "a")
+            .with_attr("k", "1")
+            .with_attr("m", "2");
+        let bytes = event.to_canonical_bytes()?;
+        assert_eq!(AuditEvent::from_canonical_bytes(&bytes)?, event);
+        let second = bytes.iter().rposition(|b| *b == b'm');
+        for key in *b"ka" {
+            let mut changed = bytes.clone();
+            changed[second.ok_or(ScoreError::InvalidEncoding)?] = key;
+            assert!(AuditEvent::from_canonical_bytes(&changed).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn every_changed_byte_of_a_stored_entry_is_noticed() -> Result<(), ScoreError> {
+        let stored = entry(1, [0; 32])?.to_canonical_bytes()?;
+        let accepted = |bytes: &[u8]| {
+            SignedAuditEntry::from_canonical_bytes(bytes)
+                .is_ok_and(|entry| verify_audit_chain(&[entry], None, &[], resolve).is_ok())
+        };
+        assert!(accepted(&stored));
+        for at in 0..stored.len() {
+            assert!(!accepted(&stored[..at]), "length {at}");
+            for change in 1..=u8::MAX {
+                let mut changed = stored.clone();
+                changed[at] ^= change;
+                assert!(!accepted(&changed), "byte {at}, change {change}");
+            }
+        }
+        Ok(())
     }
 }
