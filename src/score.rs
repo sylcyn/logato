@@ -1,0 +1,226 @@
+//! The front door: one encrypted, signed log in one `SQLite` file.
+
+use core::fmt;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use zeroize::Zeroizing;
+
+use crate::crypto::{EncryptionKey, SigningKey, VerifyingKey};
+use crate::domain::{
+    AuditChainTip, AuditEvent, AuditSeverity, ChainAnchor, verify_audit_chain, verify_no_rollback,
+};
+use crate::error::ScoreError;
+use crate::id::LogId;
+use crate::logger::ScoreLogger;
+use crate::query::AuditQuery;
+use crate::retention::{RetentionPolicy, RetentionReport};
+use crate::sinks::sqlite::SqliteAuditSink;
+use crate::sinks::{FileColdBundleStore, HotAuditStore};
+
+/// The two secrets of a log: one signs entries, the other encrypts them.
+///
+/// Keep [`Keys::to_bytes`] in a secret store, never beside the log. Whoever holds the keys can
+/// read the log and add to it. Without them the log cannot be read or continued.
+#[derive(Clone, Debug)]
+pub struct Keys {
+    signing: SigningKey,
+    encryption: EncryptionKey,
+}
+
+impl Keys {
+    /// Creates new random keys.
+    pub fn generate() -> Result<Self, ScoreError> {
+        Ok(Self {
+            signing: SigningKey::generate()?,
+            encryption: EncryptionKey::generate()?,
+        })
+    }
+
+    /// The secret bytes to keep. They are wiped from memory when dropped.
+    pub fn to_bytes(&self) -> Zeroizing<[u8; 64]> {
+        let mut out = Zeroizing::new([0u8; 64]);
+        out[..32].copy_from_slice(self.signing.seed());
+        out[32..].copy_from_slice(self.encryption.as_bytes());
+        out
+    }
+
+    /// Restores keys saved with [`Self::to_bytes`].
+    pub fn from_bytes(bytes: &[u8; 64]) -> Self {
+        let (mut signing, mut encryption) = (Zeroizing::new([0u8; 32]), Zeroizing::new([0u8; 32]));
+        signing.copy_from_slice(&bytes[..32]);
+        encryption.copy_from_slice(&bytes[32..]);
+        Self {
+            signing: SigningKey::from_seed(*signing),
+            encryption: EncryptionKey::from_bytes(*encryption),
+        }
+    }
+
+    /// The public key. Anyone holding it can check the log without being able to add to it.
+    pub const fn verifying_key(&self) -> VerifyingKey {
+        self.signing.verifying_key()
+    }
+
+    /// The key that encrypts entries, for use with the lower-level types.
+    pub const fn encryption_key(&self) -> &EncryptionKey {
+        &self.encryption
+    }
+}
+
+/// A tamper-evident, encrypted log.
+///
+/// Changing, reordering or removing an earlier entry makes [`Score::verify`] fail. Removing the
+/// newest entries leaves a valid shorter log, so also keep [`Score::anchor`] somewhere else and
+/// open the log with [`Score::open_at`].
+///
+/// Open each log once at a time. Share one `Score` between threads.
+pub struct Score {
+    log: LogId,
+    keys: Keys,
+    store: Arc<SqliteAuditSink>,
+    logger: ScoreLogger,
+}
+
+impl Score {
+    /// Opens the log called `name` in the database at `path`, creating either if needed.
+    ///
+    /// Fails if the newest stored entry was not signed with `keys` or was changed.
+    pub fn open(path: impl AsRef<Path>, name: &str, keys: Keys) -> Result<Self, ScoreError> {
+        Self::start(SqliteAuditSink::open_file(path)?, name, keys, None)
+    }
+
+    /// Like [`Self::open`], but fails if the log is shorter than when `anchor` was taken, or if
+    /// the entry at `anchor` differs. An entry that was archived since is not compared.
+    pub fn open_at(
+        path: impl AsRef<Path>,
+        name: &str,
+        keys: Keys,
+        anchor: ChainAnchor,
+    ) -> Result<Self, ScoreError> {
+        Self::start(SqliteAuditSink::open_file(path)?, name, keys, Some(anchor))
+    }
+
+    /// A log that is gone when dropped, for tests.
+    pub fn in_memory(name: &str, keys: Keys) -> Result<Self, ScoreError> {
+        Self::start(SqliteAuditSink::open_in_memory()?, name, keys, None)
+    }
+
+    fn start(
+        store: SqliteAuditSink,
+        name: &str,
+        keys: Keys,
+        anchor: Option<ChainAnchor>,
+    ) -> Result<Self, ScoreError> {
+        let (log, store) = (LogId::named(name), Arc::new(store));
+        let builder = ScoreLogger::builder(log, keys.signing.clone())
+            .minimum_severity(AuditSeverity::Debug)
+            .encrypted_with(keys.encryption.clone())
+            .write_to(store.clone());
+        let builder = match anchor {
+            Some(anchor) => builder.resume_with_anchor(&*store, anchor)?,
+            None => builder.resume_from(&*store)?,
+        };
+        Ok(Self {
+            log,
+            keys,
+            logger: builder.build()?,
+            store,
+        })
+    }
+
+    /// Records `event` now. When this returns, the entry is in the database.
+    pub fn record(&self, event: &AuditEvent) -> Result<(), ScoreError> {
+        self.logger.log(event, now_ms()?).map(drop)
+    }
+
+    /// Records an ordinary action by name, such as `"backup.completed"`.
+    pub fn info(&self, action: &str) -> Result<(), ScoreError> {
+        self.record(&AuditEvent::new(AuditSeverity::Info, action))
+    }
+
+    /// Records a suspicious or sensitive action by name, such as `"login.failed"`.
+    pub fn warn(&self, action: &str) -> Result<(), ScoreError> {
+        self.record(&AuditEvent::new(AuditSeverity::Warning, action))
+    }
+
+    /// Searches the log. Results are decrypted.
+    ///
+    /// A search does not check entries, [`Self::verify`] does. Archived entries are searched only
+    /// with [`AuditQuery::with_cold_bundles`].
+    pub fn query(&self) -> AuditQuery<'_, SqliteAuditSink> {
+        AuditQuery::new(&*self.store, self.log).with_decryption_key(&self.keys.encryption)
+    }
+
+    /// Checks every entry in the database: its content, signature and place in the chain, and
+    /// that the log still reaches the newest entry this process wrote or found.
+    ///
+    /// Archived entries are not checked here. [`Self::compact`] checks the archive and reports
+    /// what it finds.
+    pub fn verify(&self) -> Result<AuditChainTip, ScoreError> {
+        let _steady = self.logger.pause_compaction();
+        let head = self.anchor()?;
+        let own = self.keys.verifying_key();
+        let entries = self.store.list_entries(self.log)?;
+        let checkpoint = self.store.latest_checkpoint(self.log)?;
+        let tip = verify_audit_chain(&entries, checkpoint.as_ref(), &[], |id| {
+            (id == own.key_id()).then_some(own)
+        })?;
+        if entries.iter().any(|e| e.log_id != self.log)
+            || checkpoint.is_some_and(|cp| cp.log_id != self.log)
+        {
+            return Err(ScoreError::ChainIntegrityViolation(
+                "the database holds an entry of another log".to_owned(),
+            ));
+        }
+        verify_no_rollback(head.seq, head.hash, &entries, tip)?;
+        Ok(tip)
+    }
+
+    /// The newest entry's number and hash. Keep it away from the database to notice if the
+    /// newest entries are removed. See [`Self::open_at`].
+    pub fn anchor(&self) -> Result<ChainAnchor, ScoreError> {
+        self.logger.head_anchor()
+    }
+
+    /// Moves old entries into signed archive files in `folder` and deletes expired archives,
+    /// as `policy` says.
+    ///
+    /// Check the report. Archives that are damaged, unknown or missing from the middle are listed
+    /// there and never deleted. A missing oldest archive looks like an expired one and is not
+    /// reported.
+    pub fn compact(
+        &self,
+        folder: impl AsRef<Path>,
+        policy: RetentionPolicy,
+    ) -> Result<RetentionReport, ScoreError> {
+        self.logger.compact_as(
+            policy,
+            &*self.store,
+            &FileColdBundleStore::open_dir(folder)?,
+            |_| None,
+            now_ms()?,
+        )
+    }
+
+    /// The full logger, for traces and explicit timestamps.
+    pub const fn logger(&self) -> &ScoreLogger {
+        &self.logger
+    }
+}
+
+impl fmt::Debug for Score {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Score")
+            .field("log", &self.log)
+            .finish_non_exhaustive()
+    }
+}
+
+fn now_ms() -> Result<u64, ScoreError> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|now| u64::try_from(now.as_millis()).ok())
+        .ok_or_else(|| ScoreError::Config("the system clock is before 1970".to_owned()))
+}

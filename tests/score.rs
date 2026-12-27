@@ -1,0 +1,360 @@
+//! The front door: `Score` and `Keys`.
+#![cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use score::{
+    AuditEvent, AuditSeverity, EncryptionKey, Keys, LogId, RetentionPolicy, Score, ScoreError,
+    ScoreLogger, SigningKey, SqliteAuditSink, UserId,
+};
+
+/// A folder that is removed when the test ends.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("score-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        Self(path)
+    }
+
+    fn db(&self) -> PathBuf {
+        self.0.join("audit.db")
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn sql(path: &Path, statement: &str) -> Result<(), ScoreError> {
+    rusqlite::Connection::open(path)
+        .and_then(|conn| conn.execute_batch(statement))
+        .map_err(|e| ScoreError::Storage(e.to_string()))
+}
+
+#[test]
+fn a_log_continues_after_reopening_with_saved_keys() -> Result<(), ScoreError> {
+    let folder = Folder::new("reopen");
+    let saved = Keys::generate()?.to_bytes();
+    {
+        let log = Score::open(folder.db(), "app", Keys::from_bytes(&saved))?;
+        log.info("app.started")?;
+        log.record(
+            &AuditEvent::new(AuditSeverity::Debug, "cache.miss")
+                .with_actor_user(UserId::from_bytes([7; 16])),
+        )?;
+    }
+    let log = Score::open(folder.db(), "app", Keys::from_bytes(&saved))?;
+    log.warn("login.failed")?;
+    assert_eq!(log.verify()?.tip_seq, 3);
+    let found = log.query().where_action_prefix("login.").to_vec()?;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].entry.seq, 3);
+    Ok(())
+}
+
+#[test]
+fn nothing_readable_reaches_the_disk() -> Result<(), ScoreError> {
+    let folder = Folder::new("disk");
+    let log = Score::open(folder.db(), "app-name-marker", Keys::generate()?)?;
+    log.record(
+        &AuditEvent::new(AuditSeverity::Info, "action-marker")
+            .with_target("kind-marker", "id-marker")
+            .with_attr("key-marker", "value-marker"),
+    )?;
+    let mut files = 0;
+    for file in std::fs::read_dir(&folder.0).map_err(|e| ScoreError::Storage(e.to_string()))? {
+        let path = file.map_err(|e| ScoreError::Storage(e.to_string()))?.path();
+        let bytes = std::fs::read(path).map_err(|e| ScoreError::Storage(e.to_string()))?;
+        assert!(!bytes.windows(6).any(|w| w == b"marker"));
+        files += 1;
+    }
+    assert!(files > 0);
+    Ok(())
+}
+
+#[test]
+fn other_keys_can_neither_open_nor_continue_the_log() -> Result<(), ScoreError> {
+    let folder = Folder::new("keys");
+    Score::open(folder.db(), "app", Keys::generate()?)?.info("first")?;
+    assert!(Score::open(folder.db(), "app", Keys::generate()?).is_err());
+    Ok(())
+}
+
+#[test]
+fn changed_and_removed_entries_are_noticed() -> Result<(), ScoreError> {
+    let folder = Folder::new("tamper");
+    let saved = Keys::generate()?.to_bytes();
+    let open = || Score::open(folder.db(), "app", Keys::from_bytes(&saved));
+    let log = open()?;
+    for action in ["one", "two", "three"] {
+        log.info(action)?;
+    }
+    let anchor = log.anchor()?;
+
+    // While the log is open, removing the newest entry is noticed without a saved anchor.
+    sql(
+        &folder.db(),
+        "DELETE FROM score_audit_entries WHERE seq = 3",
+    )?;
+    assert!(log.verify().is_err());
+    drop(log);
+
+    // After a restart only the saved anchor can tell.
+    open()?.verify()?;
+    assert!(Score::open_at(folder.db(), "app", Keys::from_bytes(&saved), anchor).is_err());
+
+    // A gap is always noticed.
+    sql(
+        &folder.db(),
+        "DELETE FROM score_audit_entries WHERE seq = 1",
+    )?;
+    assert!(open().and_then(|log| log.verify()).is_err());
+    Ok(())
+}
+
+#[test]
+fn two_logs_share_a_file_without_mixing() -> Result<(), ScoreError> {
+    let folder = Folder::new("two");
+    let first = Score::open(folder.db(), "first", Keys::generate()?)?;
+    let second = Score::open(folder.db(), "second", Keys::generate()?)?;
+    first.info("a")?;
+    second.info("b")?;
+    first.info("c")?;
+    assert_eq!(first.verify()?.tip_seq, 2);
+    assert_eq!(second.verify()?.tip_seq, 1);
+    assert_eq!(second.query().to_vec()?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn archiving_keeps_the_log_valid_and_open() -> Result<(), ScoreError> {
+    let folder = Folder::new("archive");
+    let saved = Keys::generate()?.to_bytes();
+    let log = Score::open(folder.db(), "app", Keys::from_bytes(&saved))?;
+    // Two entries from long ago, then one from now.
+    for (action, at) in [("old.one", 1_000), ("old.two", 2_000)] {
+        let _ = log
+            .logger()
+            .log(&AuditEvent::new(AuditSeverity::Info, action), at)?;
+    }
+    log.info("new")?;
+    let policy = RetentionPolicy::builder()
+        .min_hot_age_days(1)
+        .max_retention_days(u32::MAX)
+        .build();
+    let report = log.compact(folder.0.join("archive"), policy)?;
+    assert_eq!(report.bundled_entries, 2);
+    assert_eq!(log.verify()?.tip_seq, 3);
+    let anchor = log.anchor()?;
+    drop(log);
+
+    let log = Score::open_at(folder.db(), "app", Keys::from_bytes(&saved), anchor)?;
+    log.info("after")?;
+    assert_eq!(log.verify()?.tip_seq, 4);
+    Ok(())
+}
+
+#[test]
+fn a_database_from_another_version_is_refused_unchanged() -> Result<(), ScoreError> {
+    let folder = Folder::new("schema");
+    drop(SqliteAuditSink::open_file(folder.db())?);
+    sql(&folder.db(), "UPDATE score_schema SET checksum = x'00'")?;
+    assert!(matches!(
+        SqliteAuditSink::open_file(folder.db()),
+        Err(ScoreError::Storage(msg)) if msg.contains("different version")
+    ));
+    Ok(())
+}
+
+fn old_entries_leave_at_once() -> RetentionPolicy {
+    RetentionPolicy::builder()
+        .min_hot_age_days(0)
+        .max_retention_days(u32::MAX)
+        .build()
+}
+
+#[test]
+fn an_unknown_signer_is_refused_instead_of_breaking_the_log() -> Result<(), ScoreError> {
+    let folder = Folder::new("signer");
+    let saved = Keys::generate()?.to_bytes();
+    let log = Score::open(folder.db(), "app", Keys::from_bytes(&saved))?;
+    log.info("one")?;
+    let event = AuditEvent::new(AuditSeverity::Info, "two");
+    let stranger = SigningKey::generate()?;
+    assert!(log.logger().log_signed_by(&event, &stranger, 1).is_err());
+    assert_eq!(log.verify()?.tip_seq, 1);
+    drop(log);
+    Score::open(folder.db(), "app", Keys::from_bytes(&saved))?;
+    Ok(())
+}
+
+#[test]
+fn a_second_copy_of_an_open_log_cannot_add_entries_out_of_place() -> Result<(), ScoreError> {
+    let folder = Folder::new("second");
+    let saved = Keys::generate()?.to_bytes();
+    let open = || Score::open(folder.db(), "app", Keys::from_bytes(&saved));
+    let first = open()?;
+    first.info("one")?;
+    let second = open()?;
+    first.info("two")?;
+    assert!(second.info("stale").is_err());
+    // Archiving removes the rows, but their numbers stay taken.
+    first.compact(folder.0.join("archive"), old_entries_leave_at_once())?;
+    assert!(second.info("stale").is_err());
+    first.info("three")?;
+    assert_eq!(first.verify()?.tip_seq, 3);
+    Ok(())
+}
+
+#[test]
+fn threads_can_record_archive_and_verify_at_once() -> Result<(), ScoreError> {
+    let folder = Folder::new("threads");
+    let log = Score::open(folder.db(), "app", Keys::generate()?)?;
+    let archive = folder.0.join("archive");
+    let results = std::thread::scope(|scope| {
+        let mut work = Vec::new();
+        for _ in 0..2 {
+            work.push(scope.spawn(|| {
+                (0..15).try_for_each(|_| {
+                    let report = log.compact(&archive, old_entries_leave_at_once())?;
+                    report
+                        .cold_continuity_error
+                        .map_or(Ok(()), |e| Err(ScoreError::Storage(e)))
+                })
+            }));
+            work.push(scope.spawn(|| (0..40).try_for_each(|_| log.info("busy"))));
+            work.push(scope.spawn(|| (0..40).try_for_each(|_| log.verify().map(drop))));
+        }
+        work.into_iter()
+            .map(|w| w.join().unwrap_or(Err(ScoreError::InvalidEncoding)))
+            .collect::<Vec<_>>()
+    });
+    for result in results {
+        result?;
+    }
+    assert_eq!(log.verify()?.tip_seq, 80);
+    Ok(())
+}
+
+#[test]
+fn archives_survive_a_lost_database() -> Result<(), ScoreError> {
+    let folder = Folder::new("lost");
+    let saved = Keys::generate()?.to_bytes();
+    let archive = folder.0.join("archive");
+    let files = || {
+        std::fs::read_dir(&archive)
+            .map(Iterator::count)
+            .map_err(|e| ScoreError::Storage(e.to_string()))
+    };
+    for (name, expected) in [("first.db", 1), ("second.db", 2)] {
+        let log = Score::open(folder.0.join(name), "app", Keys::from_bytes(&saved))?;
+        log.info(name)?;
+        let report = log.compact(&archive, old_entries_leave_at_once())?;
+        assert_eq!(files()?, expected);
+        assert_eq!(report.cold_continuity_error.is_some(), expected == 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_shared_connection_keeps_its_settings_and_refuses_open_transactions() -> Result<(), ScoreError>
+{
+    let storage = |e: rusqlite::Error| ScoreError::Storage(e.to_string());
+    let folder = Folder::new("shared");
+    std::fs::create_dir_all(&folder.0).map_err(|e| ScoreError::Storage(e.to_string()))?;
+    let conn = rusqlite::Connection::open(folder.db()).map_err(storage)?;
+    conn.execute_batch("PRAGMA synchronous = EXTRA; PRAGMA foreign_keys = OFF;")
+        .map_err(storage)?;
+    let sink = Arc::new(SqliteAuditSink::from_shared(Arc::new(Mutex::new(conn)))?);
+    let shared = sink.shared_connection();
+    let run = |statement: &str| {
+        let conn = shared.lock().map_err(|_| ScoreError::InvalidEncoding)?;
+        conn.execute_batch(statement).map_err(storage)
+    };
+    {
+        let conn = shared.lock().map_err(|_| ScoreError::InvalidEncoding)?;
+        for (name, expected) in [("synchronous", 3), ("foreign_keys", 0)] {
+            let value: i64 = conn
+                .pragma_query_value(None, name, |row| row.get(0))
+                .map_err(storage)?;
+            assert_eq!(value, expected, "{name}");
+        }
+    }
+    let logger = ScoreLogger::builder(LogId::named("app"), SigningKey::generate()?)
+        .encrypted_with(EncryptionKey::generate()?)
+        .write_to(sink)
+        .build()?;
+    run("BEGIN;")?;
+    assert!(logger.info("inside", 1).is_err());
+    run("ROLLBACK;")?;
+    logger.info("after", 2)?;
+    assert_eq!(logger.head_anchor()?.seq, 1);
+    Ok(())
+}
+
+#[test]
+fn entries_of_another_log_are_noticed() -> Result<(), ScoreError> {
+    let folder = Folder::new("moved");
+    let keys = Keys::generate()?;
+    let empty = Score::open(folder.db(), "empty", keys.clone())?;
+    Score::open(folder.db(), "full", keys)?.info("one")?;
+    let rusqlite =
+        rusqlite::Connection::open(folder.db()).map_err(|e| ScoreError::Storage(e.to_string()))?;
+    rusqlite
+        .execute(
+            "UPDATE score_audit_entries SET log_id = ?1",
+            [LogId::named("empty").as_bytes().as_slice()],
+        )
+        .map_err(|e| ScoreError::Storage(e.to_string()))?;
+    assert!(empty.verify().is_err());
+    Ok(())
+}
+
+#[test]
+fn oversized_events_and_cut_short_searches_are_errors() -> Result<(), ScoreError> {
+    let log = Score::in_memory("app", Keys::generate()?)?;
+    let huge = AuditEvent::new(AuditSeverity::Info, "x".repeat(score::MAX_EVENT_BYTES));
+    assert!(matches!(log.record(&huge), Err(ScoreError::Config(_))));
+    for _ in 0..3 {
+        log.info("small")?;
+    }
+    assert!(log.query().max_scan(2).count().is_err());
+    assert_eq!(log.query().max_scan(3).count()?, 3);
+    assert!(log.query().max_scan(2).run()?.truncated);
+    Ok(())
+}
+
+/// Several programs start at once and all open the same new file.
+#[test]
+fn several_programs_can_open_a_new_file_at_once() -> Result<(), ScoreError> {
+    const NAME: &str = "SCORE_TEST_OPEN";
+    if let Some(path) = std::env::var_os(NAME) {
+        return SqliteAuditSink::open_file(path).map(drop);
+    }
+    let folder = Folder::new("programs");
+    let program = std::env::current_exe().map_err(|e| ScoreError::Storage(e.to_string()))?;
+    for round in 0..8 {
+        let path = folder.0.join(format!("{round}.db"));
+        let running: Vec<_> = (0..4)
+            .map(|_| {
+                std::process::Command::new(&program)
+                    .args(["--exact", "several_programs_can_open_a_new_file_at_once"])
+                    .env(NAME, &path)
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+            })
+            .collect();
+        for child in running {
+            let status = child
+                .and_then(|mut c| c.wait())
+                .map_err(|e| ScoreError::Storage(e.to_string()))?;
+            assert!(status.success(), "round {round}");
+        }
+    }
+    Ok(())
+}
