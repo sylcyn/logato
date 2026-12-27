@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use zeroize::Zeroizing;
 
-use crate::codec::{WireDecoder, WireEncoder};
+use crate::codec::{Malformed, WireDecoder, WireEncoder};
 use crate::crypto::{EncryptionKey, SigningKey, VerifyingKey, hash, same};
 use crate::error::ScoreError;
 use crate::id::{DeviceId, KeyId, LogId, SpanId, TraceId, UserId};
@@ -42,14 +42,14 @@ pub enum AuditSeverity {
 }
 
 impl AuditSeverity {
-    const fn from_u8(b: u8) -> Result<Self, ScoreError> {
+    pub(crate) const fn from_u8(b: u8) -> Result<Self, Malformed> {
         match b {
             1 => Ok(Self::Debug),
             2 => Ok(Self::Info),
             3 => Ok(Self::Notice),
             4 => Ok(Self::Warning),
             5 => Ok(Self::Critical),
-            _ => Err(ScoreError::InvalidEncoding),
+            _ => Err(Malformed),
         }
     }
 }
@@ -65,11 +65,11 @@ pub enum AuditPayloadMode {
 }
 
 impl AuditPayloadMode {
-    const fn from_u8(b: u8) -> Result<Self, ScoreError> {
+    const fn from_u8(b: u8) -> Result<Self, Malformed> {
         match b {
             1 => Ok(Self::Encrypted),
             2 => Ok(Self::PlaintextOptIn),
-            _ => Err(ScoreError::InvalidEncoding),
+            _ => Err(Malformed),
         }
     }
 }
@@ -92,13 +92,13 @@ pub enum SpanBookend {
 }
 
 impl SpanBookend {
-    const fn from_u8(b: u8) -> Result<Self, ScoreError> {
+    const fn from_u8(b: u8) -> Result<Self, Malformed> {
         match b {
             1 => Ok(Self::Started),
             2 => Ok(Self::Completed),
             3 => Ok(Self::Failed),
             4 => Ok(Self::Abandoned),
-            _ => Err(ScoreError::InvalidEncoding),
+            _ => Err(Malformed),
         }
     }
 
@@ -372,7 +372,7 @@ impl SignedAuditEntry {
         };
 
         let signer_key_id = signer.verifying_key().key_id();
-        let entry_hash = compute_entry_hash(
+        let entry_hash = hash(&entry_message(
             seq,
             log_id,
             timestamp_ms,
@@ -381,7 +381,7 @@ impl SignedAuditEntry {
             &prev_hash,
             signer_key_id,
             &payload_bytes,
-        )?;
+        )?);
         let signature = signer.sign(&entry_hash);
 
         Ok(Self {
@@ -406,7 +406,7 @@ impl SignedAuditEntry {
                 self.seq
             )));
         }
-        let expected_hash = compute_entry_hash(
+        let expected_hash = hash(&entry_message(
             self.seq,
             self.log_id,
             self.timestamp_ms,
@@ -415,7 +415,7 @@ impl SignedAuditEntry {
             &self.prev_hash,
             self.signer_key_id,
             &self.payload_bytes,
-        )?;
+        )?);
         if !same(&expected_hash, &self.entry_hash) {
             return Err(ScoreError::ChainIntegrityViolation(format!(
                 "entry {} hash mismatch",
@@ -534,14 +534,14 @@ impl AuditCheckpoint {
         signer: &SigningKey,
     ) -> Result<Self, ScoreError> {
         let signer_key_id = signer.verifying_key().key_id();
-        let digest = compute_checkpoint_digest(
+        let digest = hash(&checkpoint_message(
             log_id,
             end_seq,
             &end_hash,
             created_at_ms,
             bundle_hash.as_ref(),
             signer_key_id,
-        )?;
+        )?);
         let signature = signer.sign(&digest);
         Ok(Self {
             log_id,
@@ -561,14 +561,14 @@ impl AuditCheckpoint {
                 "checkpoint signer key_id mismatch".to_owned(),
             ));
         }
-        let digest = compute_checkpoint_digest(
+        let digest = hash(&checkpoint_message(
             self.log_id,
             self.end_seq,
             &self.end_hash,
             self.created_at_ms,
             self.bundle_hash.as_ref(),
             self.signer_key_id,
-        )?;
+        )?);
         vk.verify(&digest, &self.signature).map_err(|_| {
             ScoreError::ChainIntegrityViolation("checkpoint signature invalid".to_owned())
         })
@@ -629,7 +629,7 @@ impl PrunedRangeSummary {
         bundle.verify_with(resolve_vk)?;
         let signer_key_id = signer.verifying_key().key_id();
         let entry_count = bundle.entries.len() as u64;
-        let digest = compute_pruned_digest(
+        let digest = hash(&pruned_message(
             bundle.log_id,
             bundle.from_seq,
             bundle.to_seq,
@@ -639,7 +639,7 @@ impl PrunedRangeSummary {
             &bundle.bundle_hash,
             pruned_at_ms,
             signer_key_id,
-        )?;
+        )?);
         let signature = signer.sign(&digest);
         Ok(Self {
             log_id: bundle.log_id,
@@ -662,7 +662,7 @@ impl PrunedRangeSummary {
                 "pruned summary key_id mismatch".to_owned(),
             ));
         }
-        let digest = compute_pruned_digest(
+        let digest = hash(&pruned_message(
             self.log_id,
             self.from_seq,
             self.to_seq,
@@ -672,7 +672,7 @@ impl PrunedRangeSummary {
             &self.bundle_hash,
             self.pruned_at_ms,
             self.signer_key_id,
-        )?;
+        )?);
         vk.verify(&digest, &self.signature).map_err(|_| {
             ScoreError::ChainIntegrityViolation("pruned summary signature invalid".to_owned())
         })
@@ -741,7 +741,7 @@ impl AuditBundle {
             signer_key_id,
             signature: [0u8; 64],
         };
-        bundle.bundle_hash = bundle.compute_hash()?;
+        bundle.bundle_hash = hash(&bundle.message()?);
         bundle.signature = signer.sign(&bundle.bundle_hash);
         Ok(bundle)
     }
@@ -756,7 +756,7 @@ impl AuditBundle {
             .unwrap_or(0)
     }
 
-    fn compute_hash(&self) -> Result<[u8; 32], ScoreError> {
+    pub(crate) fn message(&self) -> Result<Vec<u8>, Malformed> {
         let mut enc = WireEncoder::new();
         enc.write_bytes(BUNDLE_DOMAIN)?;
         enc.write_bytes(self.log_id.as_bytes())?;
@@ -770,7 +770,7 @@ impl AuditBundle {
         for e in &self.entries {
             enc.write_bytes(&e.entry_hash)?;
         }
-        Ok(hash(&enc.finish()))
+        Ok(enc.finish())
     }
 
     /// Serializes this cold bundle into canonical binary bytes for archival storage.
@@ -895,7 +895,7 @@ impl AuditBundle {
             expected_seq = seq_after(entry.seq)?;
             expected_prev = entry.entry_hash;
         }
-        if !same(&self.compute_hash()?, &self.bundle_hash) {
+        if !same(&hash(&self.message()?), &self.bundle_hash) {
             return Err(ScoreError::ChainIntegrityViolation(
                 "audit bundle digest mismatch".to_owned(),
             ));
@@ -917,7 +917,7 @@ pub(crate) fn seq_after(seq: u64) -> Result<u64, ScoreError> {
 
 /// Follows verified `pruned_ranges` from `expected_seq` towards `target_seq`. Every step moves
 /// forward, so this always ends.
-fn bridge_pruned(
+pub(crate) fn bridge_pruned(
     expected_seq: &mut u64,
     expected_prev: &mut [u8; 32],
     target_seq: u64,
@@ -1158,8 +1158,9 @@ pub fn verify_no_rollback(
     Ok(())
 }
 
+/// Everything an entry's hash covers.
 #[allow(clippy::too_many_arguments)]
-fn compute_entry_hash(
+pub(crate) fn entry_message(
     seq: u64,
     log_id: LogId,
     timestamp_ms: u64,
@@ -1168,7 +1169,7 @@ fn compute_entry_hash(
     prev_hash: &[u8; 32],
     signer_key_id: KeyId,
     payload_bytes: &[u8],
-) -> Result<[u8; 32], ScoreError> {
+) -> Result<Vec<u8>, Malformed> {
     let mut enc = WireEncoder::new();
     enc.write_bytes(ENTRY_HASH_DOMAIN)?;
     enc.write_u64(seq);
@@ -1179,17 +1180,17 @@ fn compute_entry_hash(
     enc.write_bytes(prev_hash)?;
     enc.write_id16(signer_key_id.as_bytes());
     enc.write_bytes(payload_bytes)?;
-    Ok(hash(&enc.finish()))
+    Ok(enc.finish())
 }
 
-fn compute_checkpoint_digest(
+pub(crate) fn checkpoint_message(
     log_id: LogId,
     end_seq: u64,
     end_hash: &[u8; 32],
     created_at_ms: u64,
     bundle_hash: Option<&[u8; 32]>,
     signer_key_id: KeyId,
-) -> Result<[u8; 32], ScoreError> {
+) -> Result<Vec<u8>, Malformed> {
     let mut enc = WireEncoder::new();
     enc.write_bytes(CHECKPOINT_DOMAIN)?;
     enc.write_bytes(log_id.as_bytes())?;
@@ -1204,11 +1205,11 @@ fn compute_checkpoint_digest(
         None => enc.write_bool(false),
     }
     enc.write_id16(signer_key_id.as_bytes());
-    Ok(hash(&enc.finish()))
+    Ok(enc.finish())
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compute_pruned_digest(
+pub(crate) fn pruned_message(
     log_id: LogId,
     from_seq: u64,
     to_seq: u64,
@@ -1218,7 +1219,7 @@ fn compute_pruned_digest(
     bundle_hash: &[u8; 32],
     pruned_at_ms: u64,
     signer_key_id: KeyId,
-) -> Result<[u8; 32], ScoreError> {
+) -> Result<Vec<u8>, Malformed> {
     let mut enc = WireEncoder::new();
     enc.write_bytes(PRUNED_DOMAIN)?;
     enc.write_bytes(log_id.as_bytes())?;
@@ -1230,13 +1231,11 @@ fn compute_pruned_digest(
     enc.write_bytes(bundle_hash)?;
     enc.write_u64(pruned_at_ms);
     enc.write_id16(signer_key_id.as_bytes());
-    Ok(hash(&enc.finish()))
+    Ok(enc.finish())
 }
 
-fn read_array<const N: usize>(dec: &mut WireDecoder<'_>) -> Result<[u8; N], ScoreError> {
-    dec.read_bytes()?
-        .try_into()
-        .map_err(|_| ScoreError::InvalidEncoding)
+fn read_array<const N: usize>(dec: &mut WireDecoder<'_>) -> Result<[u8; N], Malformed> {
+    dec.read_bytes()?.try_into().map_err(|_| Malformed)
 }
 
 fn write_opt_id16(enc: &mut WireEncoder, id: Option<[u8; 16]>) {
@@ -1249,7 +1248,7 @@ fn write_opt_id16(enc: &mut WireEncoder, id: Option<[u8; 16]>) {
     }
 }
 
-fn read_opt_id16(dec: &mut WireDecoder<'_>) -> Result<Option<[u8; 16]>, ScoreError> {
+fn read_opt_id16(dec: &mut WireDecoder<'_>) -> Result<Option<[u8; 16]>, Malformed> {
     if dec.read_bool()? {
         Ok(Some(dec.read_id16()?))
     } else {
@@ -1257,7 +1256,7 @@ fn read_opt_id16(dec: &mut WireDecoder<'_>) -> Result<Option<[u8; 16]>, ScoreErr
     }
 }
 
-fn write_opt_str(enc: &mut WireEncoder, s: Option<&str>) -> Result<(), ScoreError> {
+fn write_opt_str(enc: &mut WireEncoder, s: Option<&str>) -> Result<(), Malformed> {
     match s {
         Some(v) => {
             enc.write_bool(true);
@@ -1268,7 +1267,7 @@ fn write_opt_str(enc: &mut WireEncoder, s: Option<&str>) -> Result<(), ScoreErro
     Ok(())
 }
 
-fn read_opt_str(dec: &mut WireDecoder<'_>) -> Result<Option<String>, ScoreError> {
+fn read_opt_str(dec: &mut WireDecoder<'_>) -> Result<Option<String>, Malformed> {
     if dec.read_bool()? {
         Ok(Some(dec.read_str()?.to_owned()))
     } else {
@@ -1309,7 +1308,7 @@ mod tests {
             signer_key_id: signer().verifying_key().key_id(),
             signature: [0; 64],
         };
-        let digest = compute_pruned_digest(
+        let digest = hash(&pruned_message(
             LOG,
             from_seq,
             to_seq,
@@ -1319,7 +1318,7 @@ mod tests {
             &summary.bundle_hash,
             1,
             summary.signer_key_id,
-        )?;
+        )?);
         summary.signature = signer().sign(&digest);
         Ok(summary)
     }
@@ -1367,6 +1366,44 @@ mod tests {
             changed[second.ok_or(ScoreError::InvalidEncoding)?] = key;
             assert!(AuditEvent::from_canonical_bytes(&changed).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn every_shape_of_event_reads_back_the_same() -> Result<(), ScoreError> {
+        let severities = [
+            AuditSeverity::Debug,
+            AuditSeverity::Info,
+            AuditSeverity::Notice,
+            AuditSeverity::Warning,
+            AuditSeverity::Critical,
+        ];
+        let mut written = 0;
+        for shape in 0..1usize << 11 {
+            let has = |bit: u32| shape >> bit & 1 == 1;
+            let severity = severities[shape % severities.len()];
+            let mut event = AuditEvent::new(severity, "action");
+            event.actor_user = has(0).then(|| UserId::from_bytes([1; 16]));
+            event.actor_device = has(1).then(|| DeviceId::from_bytes([2; 16]));
+            event.target_kind = has(2).then(|| "kind".to_owned());
+            event.target_id = has(3).then(String::new);
+            event.trace_id = has(4).then(|| TraceId::from_bytes([3; 16]));
+            event.span_id = has(5).then(|| SpanId::from_bytes([4; 16]));
+            event.parent_span_id = has(6).then(|| SpanId::from_bytes([5; 16]));
+            event.bookend = has(7).then_some(SpanBookend::Started);
+            for (bit, key) in [(8, "z"), (9, ""), (10, "\u{e9}")] {
+                if has(bit) {
+                    event = event.with_attr(key, "value");
+                }
+            }
+            // Incomplete trace fields are refused before anything is written.
+            if let Ok(bytes) = event.to_canonical_bytes() {
+                assert_eq!(AuditEvent::from_canonical_bytes(&bytes)?, event);
+                written += 1;
+            }
+        }
+        // Without a trace: no span, parent or bookend. With one: a bookend needs a span.
+        assert_eq!(written, (1 + 6) << 7);
         Ok(())
     }
 

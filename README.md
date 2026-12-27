@@ -130,6 +130,25 @@ Without the `sqlite` feature, Score has no C code and no `Score` type, only the 
 score = { git = "https://github.com/sylcyn/score", rev = "<commit>", default-features = false }
 ```
 
+## Proofs
+
+[`src/proofs.rs`](src/proofs.rs) holds proofs that [Kani](https://github.com/model-checking/kani)
+checks for every possible input up to the size each one names:
+
+- Reading damaged or hostile bytes never crashes, and each value has only one accepted encoding.
+- Hashes and signatures cover every field of an entry, checkpoint, archive and removed range.
+- A stored entry reads back exactly as it was written.
+- A log that passes has no gap, repeat, reordering or entry from another log. A gap passes only if a
+  signed removed range covers all of it.
+
+They take `BLAKE3`, `Ed25519` and `XChaCha20-Poly1305` as secure. They do not cover storage,
+archiving or events' attributes, which the tests check instead. To run them on Linux or macOS with
+Kani 0.69 and 16 GB of memory, which takes a few minutes:
+
+```sh
+cargo kani --no-default-features -Z stubbing -j 4 --output-format terse
+```
+
 ## Limits
 
 - Anyone holding the keys can read the log and write a false one. If the application itself is

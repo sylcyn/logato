@@ -5,6 +5,16 @@
 
 use crate::error::ScoreError;
 
+/// The bytes are not something Score writes, or a value is too long to write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Malformed;
+
+impl From<Malformed> for ScoreError {
+    fn from(_: Malformed) -> Self {
+        Self::InvalidEncoding
+    }
+}
+
 /// Default maximum byte length permitted for a single variable-length field (16 MiB).
 pub const DEFAULT_MAX_FIELD_LEN: usize = 16 * 1024 * 1024;
 
@@ -62,10 +72,10 @@ impl WireEncoder {
     }
 
     /// Encodes a length-prefixed byte slice.
-    pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), ScoreError> {
-        let len = u32::try_from(bytes.len()).map_err(|_| ScoreError::InvalidEncoding)?;
+    pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), Malformed> {
+        let len = u32::try_from(bytes.len()).map_err(|_| Malformed)?;
         if bytes.len() > DEFAULT_MAX_FIELD_LEN {
-            return Err(ScoreError::InvalidEncoding);
+            return Err(Malformed);
         }
         self.buf.push(Tag::Bytes as u8);
         self.buf.extend_from_slice(&len.to_be_bytes());
@@ -74,11 +84,11 @@ impl WireEncoder {
     }
 
     /// Encodes a length-prefixed UTF-8 string.
-    pub fn write_str(&mut self, s: &str) -> Result<(), ScoreError> {
+    pub fn write_str(&mut self, s: &str) -> Result<(), Malformed> {
         let raw = s.as_bytes();
-        let len = u32::try_from(raw.len()).map_err(|_| ScoreError::InvalidEncoding)?;
+        let len = u32::try_from(raw.len()).map_err(|_| Malformed)?;
         if raw.len() > DEFAULT_MAX_FIELD_LEN {
-            return Err(ScoreError::InvalidEncoding);
+            return Err(Malformed);
         }
         self.buf.push(Tag::Str as u8);
         self.buf.extend_from_slice(&len.to_be_bytes());
@@ -126,51 +136,51 @@ impl<'a> WireDecoder<'a> {
         }
     }
 
-    fn take(&mut self, n: usize) -> Result<&'a [u8], ScoreError> {
-        let end = self.pos.checked_add(n).ok_or(ScoreError::InvalidEncoding)?;
+    fn take(&mut self, n: usize) -> Result<&'a [u8], Malformed> {
+        let end = self.pos.checked_add(n).ok_or(Malformed)?;
         if end > self.input.len() {
-            return Err(ScoreError::InvalidEncoding);
+            return Err(Malformed);
         }
         let slice = &self.input[self.pos..end];
         self.pos = end;
         Ok(slice)
     }
 
-    fn expect_tag(&mut self, expected: Tag) -> Result<(), ScoreError> {
+    fn expect_tag(&mut self, expected: Tag) -> Result<(), Malformed> {
         let actual = self.take(1)?[0];
         if actual != expected as u8 {
-            return Err(ScoreError::InvalidEncoding);
+            return Err(Malformed);
         }
         Ok(())
     }
 
-    fn read_len_u32(&mut self) -> Result<usize, ScoreError> {
+    fn read_len_u32(&mut self) -> Result<usize, Malformed> {
         let raw = self.take(4)?;
         let len = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
         if len > self.max_field_len {
-            return Err(ScoreError::InvalidEncoding);
+            return Err(Malformed);
         }
         Ok(len)
     }
 
     /// Reads a tagged boolean.
-    pub fn read_bool(&mut self) -> Result<bool, ScoreError> {
+    pub fn read_bool(&mut self) -> Result<bool, Malformed> {
         self.expect_tag(Tag::Bool)?;
         match self.take(1)?[0] {
             0 => Ok(false),
             1 => Ok(true),
-            _ => Err(ScoreError::InvalidEncoding),
+            _ => Err(Malformed),
         }
     }
 
     /// Reads a tagged `u8`.
-    pub fn read_u8(&mut self) -> Result<u8, ScoreError> {
+    pub fn read_u8(&mut self) -> Result<u8, Malformed> {
         self.expect_tag(Tag::U8)?;
         Ok(self.take(1)?[0])
     }
 
     /// Reads a tagged big-endian `u64`.
-    pub fn read_u64(&mut self) -> Result<u64, ScoreError> {
+    pub fn read_u64(&mut self) -> Result<u64, Malformed> {
         self.expect_tag(Tag::U64)?;
         let b = self.take(8)?;
         Ok(u64::from_be_bytes([
@@ -179,22 +189,22 @@ impl<'a> WireDecoder<'a> {
     }
 
     /// Reads a tagged length-prefixed byte slice without copying.
-    pub fn read_bytes(&mut self) -> Result<&'a [u8], ScoreError> {
+    pub fn read_bytes(&mut self) -> Result<&'a [u8], Malformed> {
         self.expect_tag(Tag::Bytes)?;
         let len = self.read_len_u32()?;
         self.take(len)
     }
 
     /// Reads a tagged UTF-8 string slice without copying.
-    pub fn read_str(&mut self) -> Result<&'a str, ScoreError> {
+    pub fn read_str(&mut self) -> Result<&'a str, Malformed> {
         self.expect_tag(Tag::Str)?;
         let len = self.read_len_u32()?;
         let raw = self.take(len)?;
-        core::str::from_utf8(raw).map_err(|_| ScoreError::InvalidEncoding)
+        core::str::from_utf8(raw).map_err(|_| Malformed)
     }
 
     /// Reads a tagged 16-byte domain identifier.
-    pub fn read_id16(&mut self) -> Result<[u8; 16], ScoreError> {
+    pub fn read_id16(&mut self) -> Result<[u8; 16], Malformed> {
         self.expect_tag(Tag::Id16)?;
         let raw = self.take(16)?;
         let mut out = [0u8; 16];
@@ -209,15 +219,15 @@ impl<'a> WireDecoder<'a> {
 
     /// Reads an array header, enforces the nesting depth limit, and rejects counts exceeding
     /// the remaining input byte length (preventing attacker-driven `Vec::with_capacity` OOM).
-    pub fn enter_array(&mut self) -> Result<u32, ScoreError> {
+    pub fn enter_array(&mut self) -> Result<u32, Malformed> {
         if self.depth >= self.max_depth {
-            return Err(ScoreError::InvalidEncoding);
+            return Err(Malformed);
         }
         self.expect_tag(Tag::Array)?;
         let b = self.take(4)?;
         let count = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
         if (count as usize) > self.remaining() {
-            return Err(ScoreError::InvalidEncoding);
+            return Err(Malformed);
         }
         self.depth += 1;
         Ok(count)
@@ -229,10 +239,10 @@ impl<'a> WireDecoder<'a> {
     }
 
     /// Verifies that all input bytes have been consumed (strict canonical check).
-    pub fn finish(self) -> Result<(), ScoreError> {
+    pub fn finish(self) -> Result<(), Malformed> {
         let remaining = self.input.len().saturating_sub(self.pos);
         if remaining != 0 {
-            return Err(ScoreError::InvalidEncoding);
+            return Err(Malformed);
         }
         Ok(())
     }
@@ -243,7 +253,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn values_round_trip_and_leftovers_are_refused() -> Result<(), ScoreError> {
+    fn values_round_trip_and_leftovers_are_refused() -> Result<(), Malformed> {
         let mut enc = WireEncoder::new();
         enc.write_bool(true);
         enc.write_u8(1);
@@ -254,7 +264,7 @@ mod tests {
         enc.write_array_header(1);
         enc.write_u8(10);
         let bytes = enc.finish();
-        let read = |bytes: &[u8]| -> Result<(), ScoreError> {
+        let read = |bytes: &[u8]| -> Result<(), Malformed> {
             let mut dec = WireDecoder::new(bytes);
             assert!(dec.read_bool()?);
             assert_eq!((dec.read_u8()?, dec.read_u64()?), (1, 999));

@@ -35,6 +35,8 @@ mod error;
 mod files;
 mod id;
 mod logger;
+#[cfg(kani)]
+mod proofs;
 mod query;
 mod registry;
 mod retention;

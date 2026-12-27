@@ -28,6 +28,7 @@ required-features = ["sqlite"]
 
 [lints.rust]
 unsafe_code = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 missing_docs = "warn"
 unused_must_use = "deny"
 
