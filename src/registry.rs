@@ -103,7 +103,8 @@ impl ScoreRegistry {
         logger.log(event, now_ms)
     }
 
-    /// Flushes async sinks on the default logger and every registered named logger.
+    /// Flushes async sinks on the default logger and every registered named logger. Reaches
+    /// every one, then returns the first error.
     pub fn flush_all() -> Result<(), ScoreError> {
         let loggers = {
             let guard = registry()
@@ -115,13 +116,14 @@ impl ScoreRegistry {
             }
             list
         };
-        for logger in loggers {
-            logger.flush()?;
-        }
-        Ok(())
+        loggers
+            .iter()
+            .map(|logger| logger.flush())
+            .fold(Ok(()), Result::and)
     }
 
-    /// Flushes and cleanly shuts down all registered loggers and clears the registry.
+    /// Flushes and cleanly shuts down all registered loggers and clears the registry. Reaches
+    /// every one, then returns the first error.
     pub fn close_and_flush_all() -> Result<(), ScoreError> {
         let loggers = {
             let mut guard = registry()
@@ -134,9 +136,9 @@ impl ScoreRegistry {
             }
             list
         };
-        for logger in loggers {
-            logger.close_and_flush()?;
-        }
-        Ok(())
+        loggers
+            .iter()
+            .map(|logger| logger.close_and_flush())
+            .fold(Ok(()), Result::and)
     }
 }

@@ -348,6 +348,55 @@ fn score_registry_supports_ambient_default_and_named_identities() -> Result<(), 
     ));
     let _ = ScoreRegistry::unregister("billing")?;
     ScoreRegistry::clear_default()?;
+
+    // One failing logger does not stop the others from closing.
+    let healthy = Arc::new(background_logger(&[Arc::new(MemoryAuditSink::new())])?);
+    let failing = Arc::new(background_logger(&[Arc::new(FullDisk)])?);
+    ScoreRegistry::register("a", Arc::clone(&failing))?;
+    ScoreRegistry::register("b", Arc::clone(&healthy))?;
+    failing.info("app.stopped", t0)?;
+    assert!(ScoreRegistry::flush_all().is_err());
+    failing.info("app.stopped", t0)?;
+    assert!(ScoreRegistry::close_and_flush_all().is_err());
+    assert!(healthy.info("app.stopped", t0).is_err());
+    Ok(())
+}
+
+struct FullDisk;
+
+impl AuditSink for FullDisk {
+    fn write_entry(&self, _: &SignedAuditEntry) -> Result<(), ScoreError> {
+        Err(ScoreError::Storage("disk full".to_owned()))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn background_logger(sinks: &[Arc<dyn AuditSink>]) -> Result<ScoreLogger, ScoreError> {
+    sinks
+        .iter()
+        .fold(
+            ScoreLogger::builder(LOG, SigningKey::generate()?).allow_plaintext_opt_in(),
+            |builder, sink| builder.write_to_async(Arc::clone(sink), 8, BackpressurePolicy::Block),
+        )
+        .build()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn closing_reaches_every_destination_after_one_fails() -> Result<(), ScoreError> {
+    let healthy = Arc::new(MemoryAuditSink::new());
+    let logger = background_logger(&[Arc::new(FullDisk), Arc::clone(&healthy) as _])?;
+    logger.info("app.started", 1)?;
+    assert!(matches!(logger.flush(), Err(ScoreError::Storage(e)) if e == "disk full"));
+    assert_eq!(healthy.list_entries(LOG)?.len(), 1);
+    logger.info("app.stopped", 2)?;
+    assert!(matches!(logger.close_and_flush(), Err(ScoreError::Storage(e)) if e == "disk full"));
+    assert_eq!(healthy.list_entries(LOG)?.len(), 2);
+    // Every destination is closed now. An open one would make this a partial write.
+    assert!(matches!(
+        logger.info("late", 3),
+        Err(ScoreError::Storage(_))
+    ));
     Ok(())
 }
 

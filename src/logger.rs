@@ -467,21 +467,28 @@ impl ScoreLogger {
     }
 
     /// Flushes all background sinks registered via [`ScoreLoggerBuilder::write_to_async`].
+    /// Reaches every one, then returns the first error.
     pub fn flush(&self) -> Result<(), ScoreError> {
         #[cfg(not(target_arch = "wasm32"))]
-        for sink in &self.async_sinks {
-            sink.flush()?;
-        }
+        return self
+            .async_sinks
+            .iter()
+            .map(|sink| sink.flush())
+            .fold(Ok(()), Result::and);
+        #[cfg(target_arch = "wasm32")]
         Ok(())
     }
 
     /// Flushes and cleanly shuts down all background sinks registered via
-    /// [`ScoreLoggerBuilder::write_to_async`].
+    /// [`ScoreLoggerBuilder::write_to_async`]. Reaches every one, then returns the first error.
     pub fn close_and_flush(&self) -> Result<(), ScoreError> {
         #[cfg(not(target_arch = "wasm32"))]
-        for sink in &self.async_sinks {
-            sink.close_and_flush()?;
-        }
+        return self
+            .async_sinks
+            .iter()
+            .map(|sink| sink.close_and_flush())
+            .fold(Ok(()), Result::and);
+        #[cfg(target_arch = "wasm32")]
         Ok(())
     }
 
