@@ -171,6 +171,27 @@ job.finish()?;
 End every trace with `finish` or `fail`. One that is dropped early is recorded as abandoned, but if
 that write fails you are not told.
 
+### Export as JSON
+
+`to_json` turns a record into one line of the Compact Log Event Format (CLEF), which Seq and other
+log tools read:
+
+```rust
+log.verify()?;
+for record in log.query().since_seq(last_exported + 1).to_vec()? {
+    writeln!(file, "{}", record.to_json())?;
+}
+```
+
+```json
+{"@t":"2026-01-31T09:30:00.000Z","@l":"Warning","@m":"login.failed","log":"5d1c…","seq":2,"hash":"9f0a…","signer":"77be…","target_kind":"account","target_id":"sam","attributes":{"reason":"bad password"}}
+```
+
+- The export is not encrypted, and nothing protects it from changes. Send it only where the log's
+  contents may be read. The `seq` and `hash` of a line find its entry in the log, which is the proof.
+- Run `verify` first. A search leaves out entries that are damaged.
+- Export before you archive, or add `.with_cold_bundles(...)`.
+
 ## Go further
 
 `ScoreLogger` is the full logger underneath. Use it to write to several destinations, let

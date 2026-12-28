@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use score::{
-    ArchiveSettings, AuditEvent, AuditSeverity, EncryptionKey, Keys, LogId, RetentionPolicy, Score,
-    ScoreError, ScoreLogger, Settings, SettingsLimits, SigningKey, SqliteAuditSink, TraceStatus,
-    UserId,
+    ArchiveSettings, AuditEvent, AuditRecord, AuditSeverity, DeviceId, EncryptionKey, Keys, LogId,
+    RetentionPolicy, Score, ScoreError, ScoreLogger, Settings, SettingsLimits, SigningKey,
+    SqliteAuditSink, TraceStatus, UserId,
 };
 
 /// A folder that is removed when the test ends.
@@ -606,5 +606,70 @@ fn a_scope_adds_its_details_and_events_keep_their_own() -> Result<(), ScoreError
             (None, None, None),
         ]
     );
+    Ok(())
+}
+
+#[test]
+fn a_record_is_one_line_of_json_that_its_own_text_cannot_fake() -> Result<(), ScoreError> {
+    let parse = |line: &str| {
+        serde_json::from_str::<serde_json::Value>(line).map_err(|_| ScoreError::InvalidEncoding)
+    };
+    let log = Score::in_memory("app", Keys::generate()?)?;
+    log.info("plain")?;
+    let (user, device) = (UserId::from_bytes([1; 16]), DeviceId::from_bytes([2; 16]));
+    let hostile = "a\",\"seq\":9}\r\n{\"@m\":\"forged\"";
+    log.record(
+        &AuditEvent::critical(hostile)
+            .with_actor_user(user)
+            .with_actor_device(device)
+            .with_target(hostile, hostile)
+            .with_attr("seq", "9")
+            .with_attr("@t", "never")
+            .with_attr(hostile, hostile),
+    )?;
+    let job = log.start_trace("job")?;
+    let step = job.start_span("job.step")?;
+    let (trace, span, parent) = (job.trace_id(), step.span_id(), job.span_id());
+    step.finish()?;
+    job.finish()?;
+
+    let records = log.query().to_vec()?;
+    let lines: Vec<_> = records.iter().map(AuditRecord::to_json).collect();
+    assert!(lines.iter().all(|line| line.lines().count() == 1));
+
+    let plain = parse(&lines[0])?;
+    assert_eq!(plain["@m"], "plain");
+    assert_eq!(plain["@l"], "Information");
+    assert_eq!(plain["seq"], 1);
+    assert_eq!(plain["log"], LogId::named("app").to_string());
+    assert_eq!(plain["hash"].as_str().map(str::len), Some(64));
+    assert_eq!(plain["signer"], records[0].entry.signer_key_id.to_string());
+    assert_eq!(plain.as_object().map(serde_json::Map::len), Some(8));
+
+    let full = parse(&lines[1])?;
+    assert_eq!(full["@m"], hostile);
+    assert_eq!(full["@l"], "Critical");
+    assert_eq!(full["seq"], 2);
+    assert_ne!(full["@t"], "never");
+    assert_eq!(full["actor_user"], user.to_string());
+    assert_eq!(full["actor_device"], device.to_string());
+    assert_eq!(full["target_kind"], hostile);
+    assert_eq!(full["target_id"], hostile);
+    let attributes = serde_json::json!({"seq": "9", "@t": "never", hostile: hostile});
+    assert_eq!(full["attributes"], attributes);
+
+    let step = parse(&lines[3])?;
+    assert_eq!(step["@tr"], trace.to_string());
+    assert_eq!(step["span"], span.to_string());
+    assert_eq!(step["parent_span"], parent.to_string());
+
+    // Without the key there is nothing to read, and the line says so.
+    let sealed = AuditRecord {
+        event: None,
+        ..records[1].clone()
+    };
+    let sealed = parse(&sealed.to_json())?;
+    assert_eq!(sealed["@m"], "<encrypted>");
+    assert_eq!(sealed.as_object().map(serde_json::Map::len), Some(7));
     Ok(())
 }
