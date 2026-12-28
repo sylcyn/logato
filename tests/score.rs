@@ -574,15 +574,18 @@ fn every_shorthand_records_its_severity_at_the_current_time() -> Result<(), Scor
 fn a_scope_adds_its_details_and_events_keep_their_own() -> Result<(), ScoreError> {
     let log = Score::in_memory("app", Keys::generate()?)?;
     let (ada, sam) = (UserId::from_bytes([1; 16]), UserId::from_bytes([2; 16]));
+    let (phone, laptop) = (DeviceId::from_bytes([3; 16]), DeviceId::from_bytes([4; 16]));
     let tenant = log.scope().with_attr("tenant", "acme");
     let request = tenant
         .clone()
         .with_attr("request", "r1")
-        .with_actor_user(ada);
+        .with_actor_user(ada)
+        .with_actor_device(phone);
     request.info("invoice.viewed")?;
     request.record(
         &AuditEvent::warn("invoice.deleted")
             .with_actor_user(sam)
+            .with_actor_device(laptop)
             .with_attr("request", "own"),
     )?;
     tenant.info("report.sent")?;
@@ -594,16 +597,21 @@ fn a_scope_adds_its_details_and_events_keep_their_own() -> Result<(), ScoreError
         .filter_map(|record| record.event.as_ref())
         .map(|event| {
             let attr = |key| event.attributes.get(key).map(String::as_str);
-            (event.actor_user, attr("tenant"), attr("request"))
+            (
+                event.actor_user,
+                event.actor_device,
+                attr("tenant"),
+                attr("request"),
+            )
         })
         .collect();
     assert_eq!(
         details,
         [
-            (Some(ada), Some("acme"), Some("r1")),
-            (Some(sam), Some("acme"), Some("own")),
-            (None, Some("acme"), None),
-            (None, None, None),
+            (Some(ada), Some(phone), Some("acme"), Some("r1")),
+            (Some(sam), Some(laptop), Some("acme"), Some("own")),
+            (None, None, Some("acme"), None),
+            (None, None, None, None),
         ]
     );
     Ok(())

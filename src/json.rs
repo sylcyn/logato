@@ -61,6 +61,8 @@ impl fmt::Display for Timestamp {
     }
 }
 
+/// `Notice` and `Critical` have no exact match among the usual CLEF levels, so they keep their own
+/// names. Tools may not highlight them.
 const fn level(severity: AuditSeverity) -> &'static str {
     match severity {
         AuditSeverity::Debug => "Debug",
@@ -111,6 +113,7 @@ impl AuditRecord {
         if let Some(trace) = event.trace_id {
             write!(out, r#","@tr":"{trace}""#)?;
         }
+        // Not CLEF's `@sp` and `@ps`: tools expect 8 bytes there, and a `SpanId` has 16.
         if let Some(span) = event.span_id {
             write!(out, r#","span":"{span}""#)?;
         }

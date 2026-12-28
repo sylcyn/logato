@@ -13,7 +13,7 @@ use crate::domain::{
     verify_no_rollback,
 };
 use crate::error::ScoreError;
-use crate::id::{LogId, UserId};
+use crate::id::{DeviceId, LogId, UserId};
 use crate::logger::ScoreLogger;
 use crate::query::AuditQuery;
 use crate::retention::{RetentionPolicy, RetentionReport};
@@ -175,6 +175,7 @@ impl Score {
         Scope {
             log: self,
             actor_user: None,
+            actor_device: None,
             attributes: BTreeMap::new(),
         }
     }
@@ -252,6 +253,7 @@ impl Score {
 pub struct Scope<'a> {
     log: &'a Score,
     actor_user: Option<UserId>,
+    actor_device: Option<DeviceId>,
     attributes: BTreeMap<String, String>,
 }
 
@@ -268,10 +270,17 @@ impl Scope<'_> {
         self
     }
 
+    /// Names the device used, for each event that does not say.
+    pub const fn with_actor_device(mut self, device: DeviceId) -> Self {
+        self.actor_device = Some(device);
+        self
+    }
+
     /// Records `event` with this scope's details. See [`Score::record`].
     pub fn record(&self, event: &AuditEvent) -> Result<(), ScoreError> {
         let mut event = event.clone();
         event.actor_user = event.actor_user.or(self.actor_user);
+        event.actor_device = event.actor_device.or(self.actor_device);
         for (key, value) in &self.attributes {
             event
                 .attributes
