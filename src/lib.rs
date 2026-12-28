@@ -42,11 +42,15 @@ mod registry;
 mod retention;
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 mod score;
+#[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
+mod settings;
 mod sinks;
 mod trace;
 
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 pub use score::{Keys, Score};
+#[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
+pub use settings::{ArchiveSettings, Settings, SettingsLimits};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use async_sink::{AsyncAuditSink, BackpressurePolicy};

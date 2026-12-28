@@ -13,6 +13,8 @@ publish = false
 default = ["sqlite"]
 # The `Score` front door and `SqliteAuditSink`.
 sqlite = ["dep:rusqlite"]
+# Reads `Settings` from JSON, TOML and other formats that `serde` supports.
+serde = ["dep:serde"]
 
 [dependencies]
 blake3 = { version = "1.8.9", default-features = false, features = ["pure", "zeroize"] }
@@ -20,10 +22,18 @@ chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["
 ed25519-compact = { version = "2.6.1", default-features = false }
 getrandom = { version = "0.4.4", default-features = false }
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"], optional = true }
+serde = { version = "1.0.230", default-features = false, features = ["derive", "std"], optional = true }
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+serde_json = "1.0.157"
 
 [[example]]
 name = "quickstart"
+required-features = ["sqlite"]
+
+[[example]]
+name = "shared"
 required-features = ["sqlite"]
 
 [lints.rust]

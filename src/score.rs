@@ -16,6 +16,7 @@ use crate::id::LogId;
 use crate::logger::ScoreLogger;
 use crate::query::AuditQuery;
 use crate::retention::{RetentionPolicy, RetentionReport};
+use crate::settings::{Settings, SettingsLimits};
 use crate::sinks::sqlite::SqliteAuditSink;
 use crate::sinks::{FileColdBundleStore, HotAuditStore};
 
@@ -87,7 +88,8 @@ impl Score {
     ///
     /// Fails if the newest stored entry was not signed with `keys` or was changed.
     pub fn open(path: impl AsRef<Path>, name: &str, keys: Keys) -> Result<Self, ScoreError> {
-        Self::start(SqliteAuditSink::open_file(path)?, name, keys, None)
+        let store = SqliteAuditSink::open_file(path)?;
+        Self::start(store, name, keys, None, AuditSeverity::Debug)
     }
 
     /// Like [`Self::open`], but fails if the log is shorter than when `anchor` was taken, or if
@@ -98,12 +100,35 @@ impl Score {
         keys: Keys,
         anchor: ChainAnchor,
     ) -> Result<Self, ScoreError> {
-        Self::start(SqliteAuditSink::open_file(path)?, name, keys, Some(anchor))
+        let store = SqliteAuditSink::open_file(path)?;
+        Self::start(store, name, keys, Some(anchor), AuditSeverity::Debug)
+    }
+
+    /// Opens the log that `settings` describe, for settings that come from a file.
+    ///
+    /// Fails if they weaken the log further than `limits` allow. Records them as a
+    /// `score.settings` entry each time, so a later change to the file leaves a trace.
+    ///
+    /// Pass the last [`Self::anchor`] whenever there is one. Without it, settings that name
+    /// another file or log quietly start an empty one.
+    pub fn open_with(
+        settings: &Settings,
+        limits: SettingsLimits,
+        keys: Keys,
+        anchor: Option<ChainAnchor>,
+    ) -> Result<Self, ScoreError> {
+        settings.check(limits)?;
+        let store = SqliteAuditSink::open_file(&settings.path)?;
+        let minimum = settings.minimum_severity;
+        let log = Self::start(store, &settings.name, keys, anchor, minimum)?;
+        log.record(&settings.event())?;
+        Ok(log)
     }
 
     /// A log that is gone when dropped, for tests.
     pub fn in_memory(name: &str, keys: Keys) -> Result<Self, ScoreError> {
-        Self::start(SqliteAuditSink::open_in_memory()?, name, keys, None)
+        let store = SqliteAuditSink::open_in_memory()?;
+        Self::start(store, name, keys, None, AuditSeverity::Debug)
     }
 
     fn start(
@@ -111,10 +136,11 @@ impl Score {
         name: &str,
         keys: Keys,
         anchor: Option<ChainAnchor>,
+        minimum: AuditSeverity,
     ) -> Result<Self, ScoreError> {
         let (log, store) = (LogId::named(name), Arc::new(store));
         let builder = ScoreLogger::builder(log, keys.signing.clone())
-            .minimum_severity(AuditSeverity::Debug)
+            .minimum_severity(minimum)
             .encrypted_with(keys.encryption.clone())
             .write_to(store.clone());
         let builder = match anchor {

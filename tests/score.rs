@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use score::{
-    AuditEvent, AuditSeverity, EncryptionKey, Keys, LogId, RetentionPolicy, Score, ScoreError,
-    ScoreLogger, SigningKey, SqliteAuditSink, UserId,
+    ArchiveSettings, AuditEvent, AuditSeverity, EncryptionKey, Keys, LogId, RetentionPolicy, Score,
+    ScoreError, ScoreLogger, Settings, SettingsLimits, SigningKey, SqliteAuditSink, UserId,
 };
 
 /// A folder that is removed when the test ends.
@@ -357,4 +357,159 @@ fn several_programs_can_open_a_new_file_at_once() -> Result<(), ScoreError> {
         }
     }
     Ok(())
+}
+
+fn settings_entries(log: &Score) -> Result<Vec<AuditEvent>, ScoreError> {
+    let found = log.query().where_action_prefix("score.settings").to_vec()?;
+    Ok(found.into_iter().filter_map(|r| r.event).collect())
+}
+
+#[test]
+fn settings_are_followed_and_recorded_each_time() -> Result<(), ScoreError> {
+    let folder = Folder::new("settings");
+    let (keys, limits) = (Keys::generate()?, SettingsLimits::default());
+    let mut settings = Settings::new(folder.db(), "app");
+    let log = Score::open_with(&settings, limits, keys.clone(), None)?;
+    log.record(&AuditEvent::new(AuditSeverity::Debug, "cache.miss"))?;
+    assert_eq!(log.verify()?.tip_seq, 2);
+    let anchor = log.anchor()?;
+    drop(log);
+
+    settings.minimum_severity = AuditSeverity::Info;
+    settings.archive = Some(ArchiveSettings {
+        folder: folder.0.join("archive"),
+        min_hot_age_days: 30,
+        max_retention_days: 365,
+    });
+    let log = Score::open_with(&settings, limits, keys.clone(), Some(anchor))?;
+    log.record(&AuditEvent::new(AuditSeverity::Debug, "cache.miss"))?;
+    log.info("app.started")?;
+    assert_eq!(log.verify()?.tip_seq, 4);
+    let recorded = settings_entries(&log)?;
+    assert_eq!(recorded.len(), 2);
+    let levels: Vec<_> = recorded
+        .iter()
+        .map(|event| event.attributes["minimum_severity"].as_str())
+        .collect();
+    assert_eq!(levels, ["Debug", "Info"]);
+    assert_eq!(recorded[1].attributes["archive.max_retention_days"], "365");
+    if let Some(archive) = &settings.archive {
+        log.compact(&archive.folder, archive.policy())?;
+    }
+    drop(log);
+
+    // With an anchor, settings that point elsewhere cannot quietly start an empty log.
+    let elsewhere = [
+        Settings::new(folder.0.join("other.db"), "app"),
+        Settings::new(folder.db(), "other"),
+    ];
+    for moved in elsewhere {
+        let opened = Score::open_with(&moved, limits, keys.clone(), Some(anchor));
+        assert!(matches!(opened, Err(ScoreError::RollbackDetected { .. })));
+    }
+    Ok(())
+}
+
+#[test]
+fn settings_cannot_weaken_the_log_past_the_limits() -> Result<(), ScoreError> {
+    let folder = Folder::new("limits");
+    let open = |settings: &Settings, limits| {
+        Score::open_with(settings, limits, Keys::generate()?, None).map(drop)
+    };
+    let archive = |max_retention_days| {
+        Some(ArchiveSettings {
+            folder: folder.0.join("archive"),
+            min_hot_age_days: 1,
+            max_retention_days,
+        })
+    };
+    let good = Settings::new(folder.db(), "app");
+    let refused = [
+        Settings {
+            minimum_severity: AuditSeverity::Notice,
+            ..good.clone()
+        },
+        Settings {
+            archive: archive(364),
+            ..good.clone()
+        },
+        Settings::new(folder.db(), ""),
+        Settings::new("", "app"),
+    ];
+    for settings in &refused {
+        assert!(
+            open(settings, SettingsLimits::default()).is_err(),
+            "{settings:?}"
+        );
+    }
+    assert!(
+        !folder.db().exists(),
+        "refused settings must not create a log"
+    );
+
+    // Code can allow more. Even then the settings themselves are always recorded.
+    let quiet = Settings {
+        minimum_severity: AuditSeverity::Critical,
+        archive: archive(1),
+        ..good
+    };
+    let limits = SettingsLimits {
+        highest_minimum_severity: AuditSeverity::Critical,
+        least_retention_days: 1,
+    };
+    let log = Score::open_with(&quiet, limits, Keys::generate()?, None)?;
+    log.warn("login.failed")?;
+    assert_eq!(settings_entries(&log)?.len(), 1);
+    assert_eq!(log.verify()?.tip_seq, 1);
+    Ok(())
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn settings_files_are_read_strictly() {
+    let read = |text: &str| serde_json::from_str::<Settings>(text);
+    let full = r#"{
+        "path": "data/audit.db",
+        "name": "my-app",
+        "minimum_severity": "info",
+        "archive": {
+            "folder": "data/archive",
+            "min_hot_age_days": 30,
+            "max_retention_days": 730
+        }
+    }"#;
+    let expected = Settings {
+        minimum_severity: AuditSeverity::Info,
+        archive: Some(ArchiveSettings {
+            folder: "data/archive".into(),
+            min_hot_age_days: 30,
+            max_retention_days: 730,
+        }),
+        ..Settings::new("data/audit.db", "my-app")
+    };
+    assert_eq!(read(full).ok(), Some(expected));
+    assert_eq!(
+        read(r#"{"path": "a.db", "name": "a"}"#).ok(),
+        Some(Settings::new("a.db", "a"))
+    );
+    for (from, to) in [
+        ("minimum_severity", "minimum_severty"),
+        ("min_hot_age_days", "min_hot_days"),
+        ("\"info\"", "\"information\""),
+        ("\"info\"", "2"),
+        ("730", "-1"),
+        ("\"name\": \"my-app\",", ""),
+        (
+            "\"name\": \"my-app\",",
+            "\"name\": \"my-app\", \"name\": \"b\",",
+        ),
+        (
+            "\"name\": \"my-app\",",
+            "\"name\": \"my-app\", \"keys\": \"00\",",
+        ),
+    ] {
+        let changed = full.replacen(from, to, 1);
+        assert_ne!(changed, full);
+        assert!(read(&changed).is_err(), "{changed}");
+    }
 }

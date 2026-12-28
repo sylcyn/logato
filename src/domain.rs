@@ -26,6 +26,11 @@ pub const MAX_EVENT_BYTES: usize = 1024 * 1024;
 
 /// Severity tier for configurable sink filtering.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Deserialize),
+    serde(rename_all = "lowercase")
+)]
 #[repr(u8)]
 pub enum AuditSeverity {
     /// Low-level security diagnostics.

@@ -95,6 +95,52 @@ the end. A missing *oldest* archive looks like an expired one and is not reporte
 
 Searches cover the database only. Add `.with_cold_bundles(...)` to search the archive too.
 
+### Share one log across the program
+
+Pass `&log` to the code that needs it. When that is not practical, keep it in a `OnceLock`:
+
+```rust
+static AUDIT: OnceLock<Score> = OnceLock::new();
+```
+
+`cargo run --example shared` shows this, with an error for anything logged before the log is open.
+
+### Read settings from a file
+
+Turn on the `serde` feature and read `Settings` with any format it supports, such as JSON:
+
+```json
+{
+  "path": "data/audit.db",
+  "name": "my-app",
+  "minimum_severity": "info",
+  "archive": {
+    "folder": "data/archive",
+    "min_hot_age_days": 30,
+    "max_retention_days": 730
+  }
+}
+```
+
+```rust
+let settings: Settings = serde_json::from_str(&text)?;
+let log = Score::open_with(&settings, SettingsLimits::default(), keys, Some(anchor))?;
+
+if let Some(archive) = &settings.archive {
+    log.compact(&archive.folder, archive.policy())?;
+}
+```
+
+Only `path` and `name` are required. An unknown or misspelled setting is an error.
+
+Whoever can edit this file can weaken the log, so:
+
+- `SettingsLimits`, set in code, says how far it may go. By default a file can leave out only
+  `debug` events and must keep archives for at least 365 days.
+- Each `open_with` records the settings in the log as `score.settings`.
+- Pass the last anchor. Without it, a changed `path` or `name` quietly starts an empty log.
+- Keys and turning encryption off are never settings.
+
 ### Follow one job through several steps
 
 A trace links the entries of one job and records how it ended:
