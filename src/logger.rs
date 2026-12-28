@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::async_sink::{AsyncAuditSink, BackpressurePolicy};
 use crate::crypto::{EncryptionKey, SigningKey, VerifyingKey, same};
-use crate::domain::{AuditEvent, AuditSeverity, ChainAnchor, SignedAuditEntry, seq_after};
+use crate::domain::{
+    AuditEvent, AuditSeverity, ChainAnchor, SignedAuditEntry, seq_after, shorthands,
+};
 use crate::error::ScoreError;
 use crate::id::{KeyId, LogId, TraceId};
 use crate::retention::{RetentionPolicy, RetentionReport, execute_retention_with_keys};
@@ -102,6 +104,26 @@ enum PayloadSecurity {
     PlaintextOptIn,
 }
 
+/// Gives the current time in milliseconds since 1970.
+type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn system_clock() -> Result<u64, ScoreError> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|now| u64::try_from(now.as_millis()).ok())
+        .ok_or_else(|| ScoreError::Config("the system clock is before 1970".to_owned()))
+}
+
+/// `build` refuses a logger without a clock here, so this is not reached.
+#[cfg(target_arch = "wasm32")]
+fn system_clock() -> Result<u64, ScoreError> {
+    Err(ScoreError::Config(
+        "set a clock with with_clock(...)".to_owned(),
+    ))
+}
+
 /// Fluent builder for [`ScoreLogger`].
 pub struct ScoreLoggerBuilder {
     log_id: LogId,
@@ -115,6 +137,7 @@ pub struct ScoreLoggerBuilder {
     /// `(seq, entry_hash, timestamp_ms)` of the entry the chain continues from.
     initial_tip: (u64, [u8; 32], u64),
     trusted_signers: Vec<VerifyingKey>,
+    clock: Option<Clock>,
 }
 
 impl ScoreLoggerBuilder {
@@ -255,6 +278,16 @@ impl ScoreLoggerBuilder {
         self
     }
 
+    /// Reads the time from `clock`, in milliseconds since 1970, instead of the system clock.
+    ///
+    /// Use it for tests, or for an application with its own clock. It is required in a browser,
+    /// which has no system clock that Score can read.
+    #[must_use]
+    pub fn with_clock(mut self, clock: impl Fn() -> u64 + Send + Sync + 'static) -> Self {
+        self.clock = Some(Arc::new(clock));
+        self
+    }
+
     /// Builds the [`ScoreLogger`], failing closed if neither encryption nor explicit plaintext
     /// opt-in was selected.
     pub fn build(self) -> Result<ScoreLogger, ScoreError> {
@@ -267,6 +300,11 @@ impl ScoreLoggerBuilder {
                 ));
             }
         };
+        if cfg!(target_arch = "wasm32") && self.clock.is_none() {
+            return Err(ScoreError::Config(
+                "set a clock with with_clock(...)".to_owned(),
+            ));
+        }
         Ok(ScoreLogger {
             log_id: self.log_id,
             default_signer: self.signer,
@@ -279,6 +317,7 @@ impl ScoreLoggerBuilder {
             tip: Mutex::new(self.initial_tip),
             trusted_signers: self.trusted_signers,
             compaction: Mutex::new(()),
+            clock: self.clock,
         })
     }
 }
@@ -298,6 +337,8 @@ pub struct ScoreLogger {
     trusted_signers: Vec<VerifyingKey>,
     /// Held while entries move to the archive, so two runs cannot work from different views.
     compaction: Mutex<()>,
+    /// The system clock is used when there is none.
+    clock: Option<Clock>,
 }
 
 impl ScoreLogger {
@@ -326,6 +367,7 @@ impl ScoreLogger {
             retention: RetentionPolicy::default(),
             initial_tip: (0, [0u8; 32], 0),
             trusted_signers: Vec::new(),
+            clock: None,
         }
     }
 
@@ -342,6 +384,13 @@ impl ScoreLogger {
             seq: tip.0,
             hash: tip.1,
         })
+    }
+
+    /// The time in milliseconds since 1970, from this logger's clock.
+    pub(crate) fn now(&self) -> Result<u64, ScoreError> {
+        self.clock
+            .as_ref()
+            .map_or_else(system_clock, |clock| Ok(clock()))
     }
 
     pub(crate) const fn minimum_severity(&self) -> AuditSeverity {
@@ -372,62 +421,15 @@ impl ScoreLogger {
     /// Returns `Ok(None)` when `event.severity < minimum_severity`. A span bookend marker on
     /// `event` ([`AuditEvent::bookend`]) is dropped: only the trace API writes bookends.
     ///
-    /// Recorded timestamps never decrease along the chain: when `now_ms` is earlier than the
-    /// previous entry's timestamp (for example after the system clock was set back), the entry
-    /// records the previous entry's timestamp instead. After resuming from a store whose entries
-    /// have all been compacted into cold bundles, the first new entry uses `now_ms` as given.
-    pub fn log(
-        &self,
-        event: &AuditEvent,
-        now_ms: u64,
-    ) -> Result<Option<SignedAuditEntry>, ScoreError> {
-        self.log_signed_by(event, &self.default_signer, now_ms)
+    /// Recorded timestamps never decrease along the chain: when the clock is earlier than the
+    /// previous entry's timestamp (for example after it was set back), the entry records the
+    /// previous entry's timestamp instead. After resuming from a store whose entries have all
+    /// been compacted into cold bundles, the first new entry uses the clock as it is.
+    pub fn log(&self, event: &AuditEvent) -> Result<Option<SignedAuditEntry>, ScoreError> {
+        self.log_signed_by(event, &self.default_signer)
     }
 
-    /// Shorthand logging a `Debug`-level audit action.
-    pub fn debug(
-        &self,
-        action: impl Into<String>,
-        now_ms: u64,
-    ) -> Result<Option<SignedAuditEntry>, ScoreError> {
-        self.log(&AuditEvent::new(AuditSeverity::Debug, action), now_ms)
-    }
-
-    /// Shorthand logging an `Info`-level audit action.
-    pub fn info(
-        &self,
-        action: impl Into<String>,
-        now_ms: u64,
-    ) -> Result<Option<SignedAuditEntry>, ScoreError> {
-        self.log(&AuditEvent::new(AuditSeverity::Info, action), now_ms)
-    }
-
-    /// Shorthand logging a `Notice`-level audit action.
-    pub fn notice(
-        &self,
-        action: impl Into<String>,
-        now_ms: u64,
-    ) -> Result<Option<SignedAuditEntry>, ScoreError> {
-        self.log(&AuditEvent::new(AuditSeverity::Notice, action), now_ms)
-    }
-
-    /// Shorthand logging a `Warning`-level audit action.
-    pub fn warn(
-        &self,
-        action: impl Into<String>,
-        now_ms: u64,
-    ) -> Result<Option<SignedAuditEntry>, ScoreError> {
-        self.log(&AuditEvent::new(AuditSeverity::Warning, action), now_ms)
-    }
-
-    /// Shorthand logging a `Critical`-level audit action.
-    pub fn critical(
-        &self,
-        action: impl Into<String>,
-        now_ms: u64,
-    ) -> Result<Option<SignedAuditEntry>, ScoreError> {
-        self.log(&AuditEvent::new(AuditSeverity::Critical, action), now_ms)
-    }
+    shorthands!(log -> Option<SignedAuditEntry>);
 
     /// Starts a fluent [`AuditTraceBuilder`] for a new root trace with automatic
     /// `<name>.started` / `<name>.completed` (or `.failed`) bookend events.
@@ -436,12 +438,8 @@ impl ScoreLogger {
     }
 
     /// Shorthand that immediately starts a new root [`AuditTrace`] and emits `<name>.started`.
-    pub fn start_trace(
-        &self,
-        name: impl Into<String>,
-        now_ms: u64,
-    ) -> Result<AuditTrace<'_>, ScoreError> {
-        self.trace(name).start(now_ms)
+    pub fn start_trace(&self, name: impl Into<String>) -> Result<AuditTrace<'_>, ScoreError> {
+        self.trace(name).start()
     }
 
     /// Starts a fluent [`AuditTraceBuilder`] attached to an existing [`TraceId`] (e.g., received
@@ -501,7 +499,6 @@ impl ScoreLogger {
         &self,
         event: &AuditEvent,
         actor_signer: &SigningKey,
-        now_ms: u64,
     ) -> Result<Option<SignedAuditEntry>, ScoreError> {
         let signer = actor_signer.verifying_key();
         if signer != self.verifying_key() && !self.trusted_signers.contains(&signer) {
@@ -512,6 +509,7 @@ impl ScoreLogger {
         if event.severity < self.min_severity {
             return Ok(None);
         }
+        let now_ms = self.now()?;
         if event.bookend.is_some() {
             // Span bookend markers decide a trace's status, so only the trace API writes them
             // (through `write_bookend`); a decoded or re-logged event loses its marker here.
@@ -602,9 +600,8 @@ impl ScoreLogger {
         &self,
         hot: &H,
         cold: &C,
-        now_ms: u64,
     ) -> Result<RetentionReport, ScoreError> {
-        self.compact_and_prune_with_keys(hot, cold, |_| None, now_ms)
+        self.compact_and_prune_with_keys(hot, cold, |_| None)
     }
 
     /// Like [`Self::compact_and_prune`], additionally resolving signer keys through `resolve_vk`
@@ -614,9 +611,8 @@ impl ScoreLogger {
         hot: &H,
         cold: &C,
         resolve_vk: impl Fn(KeyId) -> Option<VerifyingKey>,
-        now_ms: u64,
     ) -> Result<RetentionReport, ScoreError> {
-        self.compact_as(self.retention, hot, cold, resolve_vk, now_ms)
+        self.compact_as(self.retention, hot, cold, resolve_vk)
     }
 
     /// Waits for a running compaction to end and holds off the next one.
@@ -632,7 +628,6 @@ impl ScoreLogger {
         hot: &H,
         cold: &C,
         resolve_vk: impl Fn(KeyId) -> Option<VerifyingKey>,
-        now_ms: u64,
     ) -> Result<RetentionReport, ScoreError> {
         let _one_at_a_time = self.pause_compaction();
         execute_retention_with_keys(
@@ -648,7 +643,7 @@ impl ScoreLogger {
                     .find(|vk| vk.key_id() == kid)
                     .or_else(|| resolve_vk(kid))
             },
-            now_ms,
+            self.now()?,
         )
     }
 }

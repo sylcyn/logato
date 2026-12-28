@@ -5,14 +5,12 @@
     doc = "Start with [`Score`]:
 
 ```
-use score::{AuditEvent, AuditSeverity, Keys, Score};
+use score::{AuditEvent, Keys, Score};
 
 # fn main() -> Result<(), score::ScoreError> {
 let log = Score::in_memory(\"my-app\", Keys::generate()?)?;
 log.info(\"backup.completed\")?;
-log.record(
-    &AuditEvent::new(AuditSeverity::Warning, \"login.failed\").with_attr(\"reason\", \"bad password\"),
-)?;
+log.record(&AuditEvent::warn(\"login.failed\").with_attr(\"reason\", \"bad password\"))?;
 
 let failed = log.query().where_action_prefix(\"login.\").to_vec()?;
 assert_eq!(failed.len(), 1);
@@ -38,7 +36,6 @@ mod logger;
 #[cfg(kani)]
 mod proofs;
 mod query;
-mod registry;
 mod retention;
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 mod score;
@@ -48,7 +45,7 @@ mod sinks;
 mod trace;
 
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
-pub use score::{Keys, Score};
+pub use score::{Keys, Scope, Score};
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 pub use settings::{ArchiveSettings, Settings, SettingsLimits};
 
@@ -64,7 +61,6 @@ pub use error::ScoreError;
 pub use id::{DeviceId, KeyId, LogId, SpanId, TraceId, UserId};
 pub use logger::{ScoreLogger, ScoreLoggerBuilder};
 pub use query::{AuditQuery, AuditQueryResult, AuditRecord, DEFAULT_MAX_SCANNED_ENTRIES};
-pub use registry::ScoreRegistry;
 pub use retention::{
     RetentionPolicy, RetentionPolicyBuilder, RetentionReport, VerifiedBundles, execute_retention,
     execute_retention_with_keys, load_verified_bundles,

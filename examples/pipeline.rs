@@ -1,13 +1,13 @@
-//! Several destinations, named loggers, entries signed by someone else and archiving. Run with
+//! Several destinations, a clock, entries signed by someone else and archiving. Run with
 //! `cargo run --example pipeline`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use score::{
-    AuditEvent, AuditQuery, AuditSeverity, AuditSink, BackpressurePolicy, ColdBundleStore,
-    ConsoleAuditSink, EncryptionKey, HotAuditStore, LogId, MemoryAuditSink, MemoryColdBundleStore,
-    RetentionPolicy, ScoreError, ScoreLogger, ScoreRegistry, SigningKey, UserId,
-    verify_audit_chain,
+    AuditEvent, AuditQuery, AuditSeverity, BackpressurePolicy, ColdBundleStore, ConsoleAuditSink,
+    EncryptionKey, HotAuditStore, LogId, MemoryAuditSink, MemoryColdBundleStore, RetentionPolicy,
+    ScoreError, ScoreLogger, SigningKey, UserId, verify_audit_chain,
 };
 
 fn main() -> Result<(), ScoreError> {
@@ -20,15 +20,18 @@ fn main() -> Result<(), ScoreError> {
     let hot = Arc::new(MemoryAuditSink::new());
     let cold = MemoryColdBundleStore::new();
 
-    // 1. Configure fluent async multi-sink encrypted pipeline + tiered retention.
-    let logger = Arc::new(
-        ScoreLogger::builder(LOG, authority_kp)
+    // 1. Write to memory from a background thread, and to the console. The clock is set by hand to
+    // show several weeks. Leave out `with_clock` to use the system clock.
+    let day = Arc::new(AtomicU64::new(10));
+    let clock = Arc::clone(&day);
+    let logger = ScoreLogger::builder(LOG, authority_kp)
             // Compaction verifies every entry, including the administrator's.
             .with_trusted_signer(admin_kp.verifying_key())
             .minimum_severity(AuditSeverity::Info)
+            .with_clock(move || clock.load(Ordering::Relaxed) * DAY_MS)
             .encrypted_with(audit_key.clone())
             .write_to_async(
-                Arc::clone(&hot) as Arc<dyn AuditSink>,
+                hot.clone(),
                 64,
                 BackpressurePolicy::Block,
             )
@@ -40,28 +43,24 @@ fn main() -> Result<(), ScoreError> {
                     .max_retention_days(365)
                     .build(),
             )
-            .build()?,
-    );
-    ScoreRegistry::register("ops", Arc::clone(&logger))?;
+            .build()?;
 
-    // 2. Log via ambient ScoreRegistry, level shorthands, and admin-signed calls asynchronously.
-    ScoreRegistry::log_named(
-        "ops",
-        &AuditEvent::new(AuditSeverity::Warning, "auth.login_failed").with_attr("attempts", "3"),
-        10 * DAY_MS,
-    )?;
+    // 2. Log as the application, then as the administrator.
+    logger.log(&AuditEvent::warn("auth.login_failed").with_attr("attempts", "3"))?;
+    day.store(12, Ordering::Relaxed);
     logger.log_signed_by(
-        &AuditEvent::new(AuditSeverity::Critical, "escrow.unwrapped")
+        &AuditEvent::critical("escrow.unwrapped")
             .with_actor_user(UserId::from_bytes([0xaa; 16]))
             .with_target("user", "bob"),
         &admin_kp,
-        12 * DAY_MS,
     )?;
-    logger.notice("billing.invoice.exported", 55 * DAY_MS)?;
-    ScoreRegistry::flush_all()?;
+    day.store(55, Ordering::Relaxed);
+    logger.notice("billing.invoice.exported")?;
+    logger.flush()?;
 
     // 3. Compact at day 56: entries older than 30 days move to immutable weekly cold bundles.
-    let report = logger.compact_and_prune(hot.as_ref(), &cold, 56 * DAY_MS)?;
+    day.store(56, Ordering::Relaxed);
+    let report = logger.compact_and_prune(hot.as_ref(), &cold)?;
     assert_eq!(report.bundled_entries, 2);
     assert_eq!(hot.list_entries(LOG)?.len(), 1);
     println!(
@@ -94,6 +93,5 @@ fn main() -> Result<(), ScoreError> {
         tip.tip_seq,
         latest.and_then(|r| r.event).map(|e| e.action)
     );
-    ScoreRegistry::close_and_flush_all()?;
-    Ok(())
+    logger.close_and_flush()
 }

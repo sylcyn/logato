@@ -2,17 +2,32 @@
 //! vs explicit plaintext opt-in, dual-key signing, tamper/rollback detection, tiered cold-bundle
 //! compaction, opt-in signed thinning, and optional SQLite storage.
 
+use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 
 use score::{
     AsyncAuditSink, AuditBundle, AuditEvent, AuditPayloadMode, AuditSeverity, AuditSink,
     BackpressurePolicy, ColdBundleStore, ConsoleAuditSink, EncryptionKey, HotAuditStore, LogId,
     MemoryAuditSink, MemoryColdBundleStore, RetentionPolicy, ScoreError, ScoreLogger,
-    ScoreRegistry, SignedAuditEntry, SigningKey, UserId, verify_audit_chain, verify_no_rollback,
+    ScoreLoggerBuilder, SignedAuditEntry, SigningKey, UserId, verify_audit_chain,
+    verify_no_rollback,
 };
 
 const DAY_MS: u64 = 86_400_000;
 const LOG: LogId = LogId::from_bytes([1; 32]);
+
+thread_local! {
+    static NOW: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Sets the time that this test's loggers read.
+fn at(now_ms: u64) {
+    NOW.set(now_ms);
+}
+
+fn builder(log: LogId, signer: SigningKey) -> ScoreLoggerBuilder {
+    ScoreLogger::builder(log, signer).with_clock(|| NOW.get())
+}
 
 #[allow(clippy::too_many_lines)]
 #[test]
@@ -24,7 +39,7 @@ fn multi_sink_encrypted_and_opt_in_plaintext_with_tamper_and_rollback_checks()
 
     // Fail closed if neither encryption nor explicit plaintext opt-in is configured!
     assert!(matches!(
-        ScoreLogger::builder(LOG, SigningKey::generate()?).build(),
+        builder(LOG, SigningKey::generate()?).build(),
         Err(ScoreError::Config(_))
     ));
 
@@ -37,7 +52,7 @@ fn multi_sink_encrypted_and_opt_in_plaintext_with_tamper_and_rollback_checks()
         }
     }));
 
-    let logger = ScoreLogger::builder(LOG, authority_kp)
+    let logger = builder(LOG, authority_kp)
         .with_trusted_signer(admin_kp.verifying_key())
         .minimum_severity(AuditSeverity::Info)
         .encrypted_with(audit_key.clone())
@@ -47,30 +62,31 @@ fn multi_sink_encrypted_and_opt_in_plaintext_with_tamper_and_rollback_checks()
 
     let t0 = 100 * DAY_MS;
     // Debug event is skipped because minimum_severity = Info.
+    at(t0);
     assert!(
         logger
-            .log(&AuditEvent::new(AuditSeverity::Debug, "noise.skip"), t0)?
+            .log(&AuditEvent::new(AuditSeverity::Debug, "noise.skip"))?
             .is_none()
     );
 
     // Entry 1: server-observed failed login (signed by authority key).
+    at(t0 + 10);
     let e1 = logger
         .log(
             &AuditEvent::new(AuditSeverity::Warning, "auth.login_failed")
                 .with_attr("reason", "bad_proof"),
-            t0 + 10,
         )?
         .ok_or(ScoreError::InvalidEncoding)?;
     assert_eq!(e1.payload_mode, AuditPayloadMode::Encrypted);
 
     // Entry 2: admin-initiated escrow unwrap (signed directly by admin's own Ed25519 key!).
+    at(t0 + 20);
     let e2 = logger
         .log_signed_by(
             &AuditEvent::new(AuditSeverity::Critical, "auth.escrow_unwrapped")
                 .with_actor_user(UserId::from_bytes([0xaa; 16]))
                 .with_target("user", "bob"),
             &admin_kp,
-            t0 + 20,
         )?
         .ok_or(ScoreError::InvalidEncoding)?;
 
@@ -125,12 +141,13 @@ fn multi_sink_encrypted_and_opt_in_plaintext_with_tamper_and_rollback_checks()
 
     // Plaintext opt-in mode works cleanly.
     let pt_sink = Arc::new(MemoryAuditSink::new());
-    let pt_logger = ScoreLogger::builder(LOG, SigningKey::generate()?)
+    let pt_logger = builder(LOG, SigningKey::generate()?)
         .allow_plaintext_opt_in()
         .write_to(Arc::clone(&pt_sink) as Arc<dyn score::AuditSink>)
         .build()?;
+    at(t0);
     let pt_entry = pt_logger
-        .log(&AuditEvent::new(AuditSeverity::Info, "home.backup.ok"), t0)?
+        .log(&AuditEvent::new(AuditSeverity::Info, "home.backup.ok"))?
         .ok_or(ScoreError::InvalidEncoding)?;
     assert_eq!(pt_entry.payload_mode, AuditPayloadMode::PlaintextOptIn);
     assert_eq!(pt_entry.open_event(None)?.action, "home.backup.ok");
@@ -155,7 +172,7 @@ fn tiered_compaction_cold_bundles_hard_expiry_and_opt_in_signed_thinning() -> Re
         .allow_signed_range_thinning(true)
         .build();
 
-    let logger = ScoreLogger::builder(LOG, authority_kp)
+    let logger = builder(LOG, authority_kp)
         .encrypted_with(audit_key)
         .write_to(Arc::clone(&hot) as Arc<dyn score::AuditSink>)
         .with_retention(policy)
@@ -164,17 +181,19 @@ fn tiered_compaction_cold_bundles_hard_expiry_and_opt_in_signed_thinning() -> Re
     // Emit 1 event every 5 days across days 10..=180 (35 entries total).
     for step in 0..35u64 {
         let ts = (10 + step * 5) * DAY_MS;
-        let _ = logger.log(
-            &AuditEvent::new(AuditSeverity::Info, format!("app.event.{step}")),
-            ts,
-        )?;
+        at(ts);
+        logger.log(&AuditEvent::new(
+            AuditSeverity::Info,
+            format!("app.event.{step}"),
+        ))?;
     }
 
     // Run compaction at day 190:
     // - Entries <= day 160 move into weekly cold bundles & leave hot storage behind a signed checkpoint.
     // - Bundles whose newest entry < day 70 expire past `max_retention_days = 120`.
     // - Alternate aged surviving bundles get thinned with signed `PrunedRangeSummary` attestations!
-    let report = logger.compact_and_prune(hot.as_ref(), &cold, 190 * DAY_MS)?;
+    at(190 * DAY_MS);
+    let report = logger.compact_and_prune(hot.as_ref(), &cold)?;
     assert!(report.bundled_entries > 20);
     assert!(report.created_bundles >= 10);
     assert!(report.expired_bundles >= 1);
@@ -246,7 +265,7 @@ fn sqlite_audit_sink_persists_resumes_and_compacts_cleanly() -> Result<(), Score
     let cold = MemoryColdBundleStore::new();
 
     // Session 1 writes 2 entries.
-    let logger1 = ScoreLogger::builder(LOG, auth_kp)
+    let logger1 = builder(LOG, auth_kp)
         .encrypted_with(audit_key.clone())
         .write_to(Arc::clone(&sink) as Arc<dyn score::AuditSink>)
         .with_retention(
@@ -257,17 +276,14 @@ fn sqlite_audit_sink_persists_resumes_and_compacts_cleanly() -> Result<(), Score
                 .build(),
         )
         .build()?;
-    let _ = logger1.log(
-        &AuditEvent::new(AuditSeverity::Info, "boot.one"),
-        10 * DAY_MS,
-    )?;
-    let _ = logger1.log(
-        &AuditEvent::new(AuditSeverity::Notice, "boot.two"),
-        20 * DAY_MS,
-    )?;
+    at(10 * DAY_MS);
+    logger1.log(&AuditEvent::new(AuditSeverity::Info, "boot.one"))?;
+    at(20 * DAY_MS);
+    logger1.log(&AuditEvent::new(AuditSeverity::Notice, "boot.two"))?;
 
     // Compact at day 20 -> entry 1 (10 days old) moves to cold bundle; entry 2 stays hot!
-    let rep = logger1.compact_and_prune(sink.as_ref(), &cold, 20 * DAY_MS)?;
+    at(20 * DAY_MS);
+    let rep = logger1.compact_and_prune(sink.as_ref(), &cold)?;
     assert_eq!(rep.bundled_entries, 1);
     assert_eq!(sink.list_entries(LOG)?.len(), 1);
     let cp = sink
@@ -280,85 +296,6 @@ fn sqlite_audit_sink_persists_resumes_and_compacts_cleanly() -> Result<(), Score
         (kid == auth_vk.key_id()).then_some(auth_vk)
     })?;
     assert_eq!(tip.tip_seq, 2);
-    Ok(())
-}
-
-#[test]
-fn score_registry_supports_ambient_default_and_named_identities() -> Result<(), ScoreError> {
-    let t0 = 100 * DAY_MS;
-
-    let def_sink = Arc::new(MemoryAuditSink::new());
-    let sec_sink = Arc::new(MemoryAuditSink::new());
-    let bill_sink = Arc::new(MemoryAuditSink::new());
-
-    let def_logger = Arc::new(
-        ScoreLogger::builder(LOG, SigningKey::generate()?)
-            .allow_plaintext_opt_in()
-            .write_to(Arc::clone(&def_sink) as Arc<dyn AuditSink>)
-            .build()?,
-    );
-    let sec_logger = Arc::new(
-        ScoreLogger::builder(LOG, SigningKey::generate()?)
-            .encrypted_with(EncryptionKey::generate()?)
-            .write_to(Arc::clone(&sec_sink) as Arc<dyn AuditSink>)
-            .build()?,
-    );
-    let bill_logger = Arc::new(
-        ScoreLogger::builder(LOG, SigningKey::generate()?)
-            .allow_plaintext_opt_in()
-            .write_to(Arc::clone(&bill_sink) as Arc<dyn AuditSink>)
-            .build()?,
-    );
-
-    ScoreRegistry::set_default(Arc::clone(&def_logger))?;
-    ScoreRegistry::register("security", Arc::clone(&sec_logger))?;
-    ScoreRegistry::register("billing", Arc::clone(&bill_logger))?;
-
-    let names = ScoreRegistry::names();
-    assert!(names.contains(&"billing".to_owned()));
-    assert!(names.contains(&"security".to_owned()));
-
-    let _ = ScoreRegistry::log_default(&AuditEvent::new(AuditSeverity::Info, "app.started"), t0)?;
-    let _ = ScoreRegistry::log_named(
-        "security",
-        &AuditEvent::new(AuditSeverity::Warning, "mfa.denied"),
-        t0 + 1,
-    )?;
-    let _ = ScoreRegistry::log_named(
-        "billing",
-        &AuditEvent::new(AuditSeverity::Notice, "invoice.paid"),
-        t0 + 2,
-    )?;
-
-    assert_eq!(def_sink.list_entries(LOG)?.len(), 1);
-    assert_eq!(sec_sink.list_entries(LOG)?.len(), 1);
-    assert_eq!(bill_sink.list_entries(LOG)?.len(), 1);
-
-    let sec_vk = sec_logger.verifying_key();
-    let sec_entries = sec_sink.list_entries(LOG)?;
-    let sec_tip = verify_audit_chain(&sec_entries, None, &[], |kid| {
-        (kid == sec_vk.key_id()).then_some(sec_vk)
-    })?;
-    assert_eq!(sec_tip.tip_seq, 1);
-
-    assert!(ScoreRegistry::unregister("security")?);
-    assert!(matches!(
-        ScoreRegistry::log_named("security", &AuditEvent::new(AuditSeverity::Info, "x"), t0),
-        Err(ScoreError::Config(_))
-    ));
-    let _ = ScoreRegistry::unregister("billing")?;
-    ScoreRegistry::clear_default()?;
-
-    // One failing logger does not stop the others from closing.
-    let healthy = Arc::new(background_logger(&[Arc::new(MemoryAuditSink::new())])?);
-    let failing = Arc::new(background_logger(&[Arc::new(FullDisk)])?);
-    ScoreRegistry::register("a", Arc::clone(&failing))?;
-    ScoreRegistry::register("b", Arc::clone(&healthy))?;
-    failing.info("app.stopped", t0)?;
-    assert!(ScoreRegistry::flush_all().is_err());
-    failing.info("app.stopped", t0)?;
-    assert!(ScoreRegistry::close_and_flush_all().is_err());
-    assert!(healthy.info("app.stopped", t0).is_err());
     Ok(())
 }
 
@@ -375,7 +312,7 @@ fn background_logger(sinks: &[Arc<dyn AuditSink>]) -> Result<ScoreLogger, ScoreE
     sinks
         .iter()
         .fold(
-            ScoreLogger::builder(LOG, SigningKey::generate()?).allow_plaintext_opt_in(),
+            builder(LOG, SigningKey::generate()?).allow_plaintext_opt_in(),
             |builder, sink| builder.write_to_async(Arc::clone(sink), 8, BackpressurePolicy::Block),
         )
         .build()
@@ -386,17 +323,17 @@ fn background_logger(sinks: &[Arc<dyn AuditSink>]) -> Result<ScoreLogger, ScoreE
 fn closing_reaches_every_destination_after_one_fails() -> Result<(), ScoreError> {
     let healthy = Arc::new(MemoryAuditSink::new());
     let logger = background_logger(&[Arc::new(FullDisk), Arc::clone(&healthy) as _])?;
-    logger.info("app.started", 1)?;
+    at(1);
+    logger.info("app.started")?;
     assert!(matches!(logger.flush(), Err(ScoreError::Storage(e)) if e == "disk full"));
     assert_eq!(healthy.list_entries(LOG)?.len(), 1);
-    logger.info("app.stopped", 2)?;
+    at(2);
+    logger.info("app.stopped")?;
     assert!(matches!(logger.close_and_flush(), Err(ScoreError::Storage(e)) if e == "disk full"));
     assert_eq!(healthy.list_entries(LOG)?.len(), 2);
     // Every destination is closed now. An open one would make this a partial write.
-    assert!(matches!(
-        logger.info("late", 3),
-        Err(ScoreError::Storage(_))
-    ));
+    at(3);
+    assert!(matches!(logger.info("late"), Err(ScoreError::Storage(_))));
     Ok(())
 }
 
@@ -417,16 +354,17 @@ fn async_audit_sink_block_mode_flushes_all_entries_and_surfaces_sink_errors()
         BackpressurePolicy::Block,
     ));
 
-    let logger = ScoreLogger::builder(LOG, SigningKey::generate()?)
+    let logger = builder(LOG, SigningKey::generate()?)
         .encrypted_with(EncryptionKey::generate()?)
         .write_to(Arc::clone(&async_sink) as Arc<dyn AuditSink>)
         .build()?;
 
     for idx in 0..20u64 {
-        let _ = logger.log(
-            &AuditEvent::new(AuditSeverity::Info, format!("burst.event.{idx}")),
-            DAY_MS + idx,
-        )?;
+        at(DAY_MS + idx);
+        logger.log(&AuditEvent::new(
+            AuditSeverity::Info,
+            format!("burst.event.{idx}"),
+        ))?;
     }
 
     async_sink.flush()?;
@@ -448,14 +386,12 @@ fn async_audit_sink_block_mode_flushes_all_entries_and_surfaces_sink_errors()
         4,
         BackpressurePolicy::Block,
     ));
-    let fail_logger = ScoreLogger::builder(LOG, SigningKey::generate()?)
+    let fail_logger = builder(LOG, SigningKey::generate()?)
         .allow_plaintext_opt_in()
         .write_to(Arc::clone(&fail_async) as Arc<dyn AuditSink>)
         .build()?;
-    let _ = fail_logger.log(
-        &AuditEvent::new(AuditSeverity::Critical, "will.fail"),
-        DAY_MS,
-    )?;
+    at(DAY_MS);
+    fail_logger.log(&AuditEvent::new(AuditSeverity::Critical, "will.fail"))?;
     assert!(matches!(fail_async.flush(), Err(ScoreError::Storage(_))));
     let _ = fail_async.close_and_flush();
     Ok(())
@@ -485,7 +421,7 @@ fn async_audit_sink_drop_newest_sheds_load_without_blocking() -> Result<(), Scor
         1,
         BackpressurePolicy::DropNewest,
     ));
-    let logger = ScoreLogger::builder(LOG, SigningKey::generate()?)
+    let logger = builder(LOG, SigningKey::generate()?)
         .allow_plaintext_opt_in()
         .write_to(Arc::clone(&async_sink) as Arc<dyn AuditSink>)
         .build()?;
@@ -496,10 +432,11 @@ fn async_audit_sink_drop_newest_sheds_load_without_blocking() -> Result<(), Scor
             .lock()
             .map_err(|_| ScoreError::Storage("gate poisoned".to_owned()))?;
         for idx in 0..20u64 {
-            let _ = logger.log(
-                &AuditEvent::new(AuditSeverity::Info, format!("flood.{idx}")),
-                DAY_MS + idx,
-            )?;
+            at(DAY_MS + idx);
+            logger.log(&AuditEvent::new(
+                AuditSeverity::Info,
+                format!("flood.{idx}"),
+            ))?;
         }
     }
 
@@ -536,7 +473,7 @@ fn file_cold_bundle_store_audit_query_write_to_async_and_level_shorthands() -> R
     let alice = UserId::from_bytes([0x42; 16]);
 
     // Fluent inline `write_to_async(...)` + level shorthands!
-    let logger = ScoreLogger::builder(LOG, SigningKey::generate()?)
+    let logger = builder(LOG, SigningKey::generate()?)
         .minimum_severity(AuditSeverity::Info)
         .encrypted_with(audit_key.clone())
         .write_to_async(
@@ -553,13 +490,16 @@ fn file_cold_bundle_store_audit_query_write_to_async_and_level_shorthands() -> R
         )
         .build()?;
 
-    let _ = logger.info("auth.login_ok", 10 * DAY_MS)?;
-    let _ = logger.warn("auth.login_failed", 40 * DAY_MS)?;
-    let _ = logger.log(
+    at(10 * DAY_MS);
+    logger.info("auth.login_ok")?;
+    at(40 * DAY_MS);
+    logger.warn("auth.login_failed")?;
+    at(45 * DAY_MS);
+    logger.log(
         &AuditEvent::new(AuditSeverity::Critical, "auth.escrow_unwrapped").with_actor_user(alice),
-        45 * DAY_MS,
     )?;
-    let _ = logger.notice("billing.invoice.exported", 46 * DAY_MS)?;
+    at(46 * DAY_MS);
+    logger.notice("billing.invoice.exported")?;
     logger.flush()?;
 
     // Fluent AuditQuery filtering encrypted records by severity, action prefix, actor, & desc order!
@@ -582,7 +522,8 @@ fn file_cold_bundle_store_audit_query_write_to_async_and_level_shorthands() -> R
     assert_eq!(alice_hits, 1);
 
     // Compact into disk-backed FileColdBundleStore -> persists .scbd files with owner-only ACLs!
-    let rep = logger.compact_and_prune(hot.as_ref(), &cold, 50 * DAY_MS)?;
+    at(50 * DAY_MS);
+    let rep = logger.compact_and_prune(hot.as_ref(), &cold)?;
     assert_eq!(rep.bundled_entries, 1);
     let disk_bundles = cold.list_bundles(LOG)?;
     assert_eq!(disk_bundles.len(), 1);
@@ -638,17 +579,19 @@ fn partial_sink_failure_advances_tip_without_forking_and_memory_rejects_duplicat
         should_fail: AtomicBool::new(true),
         inner: MemoryAuditSink::new(),
     });
-    let solo_logger = ScoreLogger::builder(LOG, SigningKey::generate()?)
+    let solo_logger = builder(LOG, SigningKey::generate()?)
         .allow_plaintext_opt_in()
         .write_to(Arc::clone(&solo_flaky) as Arc<dyn AuditSink>)
         .build()?;
+    at(500);
     assert!(matches!(
-        solo_logger.info("auth.total_fail", 500),
+        solo_logger.info("auth.total_fail"),
         Err(ScoreError::Storage(_))
     ));
     solo_flaky.should_fail.store(false, Ordering::Release);
+    at(501);
     let retried = solo_logger
-        .info("auth.total_fail", 501)?
+        .info("auth.total_fail")?
         .ok_or_else(|| ScoreError::Storage("missing retried entry".to_owned()))?;
     assert_eq!(retried.seq, 1);
 
@@ -660,14 +603,15 @@ fn partial_sink_failure_advances_tip_without_forking_and_memory_rejects_duplicat
         inner: MemoryAuditSink::new(),
     });
 
-    let logger = ScoreLogger::builder(LOG, signer)
+    let logger = builder(LOG, signer)
         .encrypted_with(audit_key)
         .write_to(Arc::clone(&healthy) as Arc<dyn AuditSink>)
         .write_to(Arc::clone(&flaky) as Arc<dyn AuditSink>)
         .build()?;
 
+    at(1_000);
     let err = logger
-        .info("auth.first", 1_000)
+        .info("auth.first")
         .err()
         .ok_or_else(|| ScoreError::Storage("expected PartialWrite".to_owned()))?;
     let ScoreError::PartialWrite {
@@ -693,8 +637,9 @@ fn partial_sink_failure_advances_tip_without_forking_and_memory_rejects_duplicat
     // Once `flaky` recovers, backfill entry 1 directly and continue logging seq = 2 with zero fork!
     flaky.should_fail.store(false, Ordering::Release);
     flaky.write_entry(&committed_e1)?;
+    at(2_000);
     let e2 = logger
-        .info("auth.second", 2_000)?
+        .info("auth.second")?
         .ok_or_else(|| ScoreError::Storage("missing entry 2".to_owned()))?;
     assert_eq!(e2.seq, 2);
 
@@ -770,7 +715,7 @@ fn audit_bundle_binds_timestamps_and_retention_rejects_tampered_bundle() -> Resu
     let vk = signer.verifying_key();
     let hot = Arc::new(MemoryAuditSink::new());
     let cold = MemoryColdBundleStore::new();
-    let logger = ScoreLogger::builder(LOG, signer)
+    let logger = builder(LOG, signer)
         .allow_plaintext_opt_in()
         .write_to(Arc::clone(&hot) as Arc<dyn AuditSink>)
         .with_retention(
@@ -782,9 +727,12 @@ fn audit_bundle_binds_timestamps_and_retention_rejects_tampered_bundle() -> Resu
         )
         .build()?;
 
-    let _ = logger.info("audit.e1", DAY_MS)?;
-    let _ = logger.info("audit.e2", DAY_MS + 100)?;
-    let rep = logger.compact_and_prune(hot.as_ref(), &cold, 5 * DAY_MS)?;
+    at(DAY_MS);
+    logger.info("audit.e1")?;
+    at(DAY_MS + 100);
+    logger.info("audit.e2")?;
+    at(5 * DAY_MS);
+    let rep = logger.compact_and_prune(hot.as_ref(), &cold)?;
     assert_eq!(rep.created_bundles, 1);
 
     let mut bundle = cold.list_bundles(LOG)?[0].clone();
@@ -798,7 +746,8 @@ fn audit_bundle_binds_timestamps_and_retention_rejects_tampered_bundle() -> Resu
         Err(ScoreError::ChainIntegrityViolation(_))
     ));
     cold.put_bundle(&bundle)?;
-    let rep = logger.compact_and_prune(hot.as_ref(), &cold, 6 * DAY_MS)?;
+    at(6 * DAY_MS);
+    let rep = logger.compact_and_prune(hot.as_ref(), &cold)?;
     assert_eq!(rep.rejected_bundles, vec![bundle.bundle_hash]);
     assert_eq!(rep.expired_bundles, 0);
     assert_eq!(cold.list_bundles(LOG)?.len(), 1);
@@ -817,15 +766,17 @@ fn encrypted_traces_nested_spans_bookends_and_operator_queries() -> Result<(), S
     let alice = UserId::from_bytes([0x11; 16]);
     let laptop = DeviceId::from_bytes([0x22; 16]);
 
-    let logger = ScoreLogger::builder(LOG, signer)
+    let logger = builder(LOG, signer)
         .encrypted_with(EncryptionKey::from_bytes(audit_key_bytes))
         .write_to(Arc::clone(&hot) as Arc<dyn AuditSink>)
         .build()?;
 
     // 1. Unrelated untrace'd event should coexist cleanly.
-    let _ = logger.info("system.heartbeat", 1_000)?;
+    at(1_000);
+    logger.info("system.heartbeat")?;
 
     // 2. Start a root trace with automatic `.started` bookend.
+    at(2_000);
     let root = logger
         .trace("vault.rotate_key")
         .with_severity(AuditSeverity::Notice)
@@ -833,7 +784,7 @@ fn encrypted_traces_nested_spans_bookends_and_operator_queries() -> Result<(), S
         .with_actor_device(laptop)
         .with_target("vault", "primary")
         .with_attr("generation", "2")
-        .start(2_000)?;
+        .start()?;
     let trace_id = root.trace_id();
     let root_span = root.span_id();
     assert_eq!(root.parent_span_id(), None);
@@ -849,29 +800,38 @@ fn encrypted_traces_nested_spans_bookends_and_operator_queries() -> Result<(), S
     assert_eq!(in_prog.duration_ms, None);
 
     // 3. Nested child span (level 2) + grandchild span via cross-context `attach_span`.
-    let child = root.start_span("vault.rewrap_members", 2_100)?;
+    at(2_100);
+    let child = root.start_span("vault.rewrap_members")?;
     let child_span = child.span_id();
     assert_eq!(child.trace_id(), trace_id);
     assert_eq!(child.parent_span_id(), Some(root_span));
-    let _ = child.info("vault.member_rewrapped", 2_150)?;
+    at(2_150);
+    child.info("vault.member_rewrapped")?;
 
+    at(2_200);
     let remote_grandchild = logger
         .attach_span(child.context(), "vault.notify_device")
-        .start(2_200)?;
+        .start()?;
     let grandchild_span = remote_grandchild.span_id();
     assert_eq!(remote_grandchild.trace_id(), trace_id);
     assert_eq!(remote_grandchild.parent_span_id(), Some(child_span));
-    let _ = remote_grandchild.finish(2_250)?;
-    let _ = child.finish(2_300)?;
+    at(2_250);
+    remote_grandchild.finish()?;
+    at(2_300);
+    child.finish()?;
 
     // 4. Close the root trace -> emits `vault.rotate_key.completed` with duration_ms=500.
-    let _ = root.finish(2_500)?;
+    at(2_500);
+    root.finish()?;
 
     // 5. A second, failing trace to verify isolation and `.failed` summary.
-    let failing = logger.start_trace("sync.full_pass", 3_000)?;
+    at(3_000);
+    let failing = logger.start_trace("sync.full_pass")?;
     let failing_id = failing.trace_id();
-    let _ = failing.warn("sync.peer_timeout", 3_100)?;
-    let _ = failing.fail("relay unreachable", 3_400)?;
+    at(3_100);
+    failing.warn("sync.peer_timeout")?;
+    at(3_400);
+    failing.fail("relay unreachable")?;
 
     // 6. Single query for `trace_id` returns the exact 7 chronological entries of trace 1.
     let timeline = AuditQuery::new(hot.as_ref(), LOG)
@@ -979,15 +939,17 @@ fn trace_encoding_zero_ciphertext_leakage_and_fail_closed_validation() -> Result
     let raw_key = [0x55u8; 32];
     let audit_key = EncryptionKey::from_bytes(raw_key);
     let hot = Arc::new(MemoryAuditSink::new());
-    let logger = ScoreLogger::builder(LOG, signer)
+    let logger = builder(LOG, signer)
         .encrypted_with(EncryptionKey::from_bytes(raw_key))
         .write_to(Arc::clone(&hot) as Arc<dyn AuditSink>)
         .build()?;
 
-    let tr = logger.start_trace("job.secret", 10_000)?;
+    at(10_000);
+    let tr = logger.start_trace("job.secret")?;
     let trace_id = tr.trace_id();
     let span_id = tr.span_id();
-    let _ = tr.finish(10_050)?;
+    at(10_050);
+    tr.finish()?;
 
     assert!(matches!(
         AuditQuery::new(hot.as_ref(), LOG)
@@ -1051,17 +1013,18 @@ fn retention_accepts_entries_signed_by_other_trusted_keys() -> Result<(), ScoreE
     let admin_vk = admin.verifying_key();
     let hot = Arc::new(MemoryAuditSink::new());
     let cold = MemoryColdBundleStore::new();
-    let logger = ScoreLogger::builder(LOG, seeded_signer(1))
+    let logger = builder(LOG, seeded_signer(1))
         .allow_plaintext_opt_in()
         .with_trusted_signer(admin_vk)
         .write_to(Arc::clone(&hot) as Arc<dyn AuditSink>)
         .with_retention(daily_policy(365))
         .build()?;
-    let _ = logger.info("authority.event", DAY_MS)?;
-    let _ = logger.log_signed_by(
+    at(DAY_MS);
+    logger.info("authority.event")?;
+    at(DAY_MS + 10);
+    logger.log_signed_by(
         &AuditEvent::new(AuditSeverity::Critical, "admin.escrow.unwrapped"),
         &admin,
-        DAY_MS + 10,
     )?;
 
     // The single-key entry point still only knows the authority key.
@@ -1078,7 +1041,8 @@ fn retention_accepts_entries_signed_by_other_trusted_keys() -> Result<(), ScoreE
     ));
 
     let resolve = move |kid| (kid == admin_vk.key_id()).then_some(admin_vk);
-    let report = logger.compact_and_prune_with_keys(hot.as_ref(), &cold, resolve, 5 * DAY_MS)?;
+    at(5 * DAY_MS);
+    let report = logger.compact_and_prune_with_keys(hot.as_ref(), &cold, resolve)?;
     assert_eq!(report.bundled_entries, 2);
     assert_eq!(report.created_bundles, 1);
     assert_eq!(report.rejected_bundles.len(), 0);
@@ -1094,25 +1058,26 @@ fn retention_accepts_entries_signed_by_other_trusted_keys() -> Result<(), ScoreE
         }
     })?;
     // A later run verifies the mixed-signer bundle again instead of rejecting it.
-    let again = logger.compact_and_prune_with_keys(hot.as_ref(), &cold, resolve, 6 * DAY_MS)?;
+    at(6 * DAY_MS);
+    let again = logger.compact_and_prune_with_keys(hot.as_ref(), &cold, resolve)?;
     assert_eq!(again.rejected_bundles.len(), 0);
     assert_eq!(again.cold_continuity_error, None);
 
     // The same keys registered on the builder make the plain entry point work.
     let hot2 = Arc::new(MemoryAuditSink::new());
-    let logger2 = ScoreLogger::builder(LOG, seeded_signer(1))
+    let logger2 = builder(LOG, seeded_signer(1))
         .allow_plaintext_opt_in()
         .with_trusted_signer(admin_vk)
         .write_to(Arc::clone(&hot2) as Arc<dyn AuditSink>)
         .with_retention(daily_policy(365))
         .build()?;
-    let _ = logger2.log_signed_by(
+    at(DAY_MS);
+    logger2.log_signed_by(
         &AuditEvent::new(AuditSeverity::Critical, "admin.escrow.unwrapped"),
         &admin,
-        DAY_MS,
     )?;
-    let report2 =
-        logger2.compact_and_prune(hot2.as_ref(), &MemoryColdBundleStore::new(), 5 * DAY_MS)?;
+    at(5 * DAY_MS);
+    let report2 = logger2.compact_and_prune(hot2.as_ref(), &MemoryColdBundleStore::new())?;
     assert_eq!(report2.bundled_entries, 1);
     Ok(())
 }
@@ -1277,9 +1242,8 @@ fn resume_verifies_stored_head_and_anchor_detects_truncation() -> Result<(), Sco
     use score::ChainAnchor;
     let signer = seeded_signer(5);
     let chain = plain_chain(&signer, &[10, 20, 30])?;
-    let builder = || -> Result<_, ScoreError> {
-        Ok(ScoreLogger::builder(LOG, seeded_signer(5)).allow_plaintext_opt_in())
-    };
+    let builder =
+        || -> Result<_, ScoreError> { Ok(builder(LOG, seeded_signer(5)).allow_plaintext_opt_in()) };
     let store_with = |entries: &[SignedAuditEntry]| -> Result<MemoryAuditSink, ScoreError> {
         let store = MemoryAuditSink::new();
         for e in entries {
@@ -1375,7 +1339,7 @@ fn plaintext_trace_logger(
     min: AuditSeverity,
 ) -> Result<(Arc<MemoryAuditSink>, ScoreLogger), ScoreError> {
     let hot = Arc::new(MemoryAuditSink::new());
-    let logger = ScoreLogger::builder(LOG, SigningKey::generate()?)
+    let logger = builder(LOG, SigningKey::generate()?)
         .with_trusted_signer(seeded_signer(9).verifying_key())
         .minimum_severity(min)
         .allow_plaintext_opt_in()
@@ -1398,22 +1362,26 @@ fn trace_status_is_taken_only_from_root_span_bookends() -> Result<(), ScoreError
     use score::{SpanBookend, TraceStatus, root_span_id};
 
     let (hot, logger) = plaintext_trace_logger(AuditSeverity::Info)?;
-    let root = logger.start_trace("upload", 1_000)?;
+    at(1_000);
+    let root = logger.start_trace("upload")?;
     let trace_id = root.trace_id();
     assert_eq!(root.span_id(), root_span_id(trace_id));
 
     // An ordinary event whose name merely ends in `.failed` is not a bookend.
+    at(1_100);
     let plain = root
-        .warn("upload.failed", 1_100)?
+        .warn("upload.failed")?
         .ok_or(ScoreError::InvalidEncoding)?;
     assert_eq!(plain.open_event(None)?.bookend(), None);
     assert_eq!(summary_of(&hot, trace_id)?.status, TraceStatus::InProgress);
 
     // A span attached by trace id is a child of the root, and finishing it does not complete
     // the trace.
-    let attached = logger.attach_trace(trace_id, "worker").start(1_200)?;
+    at(1_200);
+    let attached = logger.attach_trace(trace_id, "worker").start()?;
     assert_eq!(attached.parent_span_id(), Some(root.span_id()));
-    let done = attached.finish(1_300)?.ok_or(ScoreError::InvalidEncoding)?;
+    at(1_300);
+    let done = attached.finish()?.ok_or(ScoreError::InvalidEncoding)?;
     assert_eq!(
         done.open_event(None)?.bookend(),
         Some(SpanBookend::Completed)
@@ -1424,7 +1392,8 @@ fn trace_status_is_taken_only_from_root_span_bookends() -> Result<(), ScoreError
     assert_eq!(in_progress.failure_reason, None);
     assert!(!in_progress.possibly_incomplete);
 
-    let _ = root.finish(1_500)?;
+    at(1_500);
+    root.finish()?;
     let finished = summary_of(&hot, trace_id)?;
     assert_eq!(finished.status, TraceStatus::Completed);
     assert_eq!(finished.duration_ms, Some(500));
@@ -1453,9 +1422,11 @@ fn dropped_trace_is_recorded_as_abandoned_and_try_finish_can_be_retried() -> Res
     }
 
     fn early_return(logger: &ScoreLogger) -> Result<score::TraceId, ScoreError> {
-        let trace = logger.start_trace("job.interrupted", 1_000)?;
+        at(1_000);
+        let trace = logger.start_trace("job.interrupted")?;
         let id = trace.trace_id();
-        let _ = trace.info("job.step", 1_250)?;
+        at(1_250);
+        trace.info("job.step")?;
         Ok(id)
     }
 
@@ -1467,9 +1438,11 @@ fn dropped_trace_is_recorded_as_abandoned_and_try_finish_can_be_retried() -> Res
     assert_eq!(abandoned.event_count, 3);
 
     // A finished handle writes nothing more when dropped.
-    let done = logger.start_trace("job.ok", 2_000)?;
+    at(2_000);
+    let done = logger.start_trace("job.ok")?;
     let done_id = done.trace_id();
-    let _ = done.finish(2_100)?;
+    at(2_100);
+    done.finish()?;
     assert_eq!(summary_of(&hot, done_id)?.event_count, 2);
 
     // A sink failure on the terminal bookend can be retried on the same handle.
@@ -1477,20 +1450,21 @@ fn dropped_trace_is_recorded_as_abandoned_and_try_finish_can_be_retried() -> Res
         fail: AtomicBool::new(false),
         inner: MemoryAuditSink::new(),
     });
-    let flaky_logger = ScoreLogger::builder(LOG, SigningKey::generate()?)
+    let flaky_logger = builder(LOG, SigningKey::generate()?)
         .allow_plaintext_opt_in()
         .write_to(Arc::clone(&flaky) as Arc<dyn AuditSink>)
         .build()?;
-    let mut retry = flaky_logger.start_trace("job.retry", 3_000)?;
+    at(3_000);
+    let mut retry = flaky_logger.start_trace("job.retry")?;
     let retry_id = retry.trace_id();
     flaky.fail.store(true, Ordering::Release);
-    assert!(matches!(
-        retry.try_finish(3_100),
-        Err(ScoreError::Storage(_))
-    ));
+    at(3_100);
+    assert!(matches!(retry.try_finish(), Err(ScoreError::Storage(_))));
     flaky.fail.store(false, Ordering::Release);
-    assert!(retry.try_finish(3_200)?.is_some());
-    assert!(retry.try_finish(3_300)?.is_none());
+    at(3_200);
+    assert!(retry.try_finish()?.is_some());
+    at(3_300);
+    assert!(retry.try_finish()?.is_none());
     drop(retry);
     let retried = summary_of(&flaky.inner, retry_id)?;
     assert_eq!(retried.status, TraceStatus::Completed);
@@ -1503,28 +1477,30 @@ fn relogged_bookend_cannot_set_another_traces_status() -> Result<(), ScoreError>
     use score::{TraceStatus, root_span_id};
 
     let (hot, logger) = plaintext_trace_logger(AuditSeverity::Info)?;
-    let victim = logger.start_trace("victim", 1_000)?;
+    at(1_000);
+    let victim = logger.start_trace("victim")?;
     let victim_id = victim.trace_id();
-    let other = logger.start_trace("other", 1_100)?;
-    let failed = other
-        .fail("boom", 1_200)?
-        .ok_or(ScoreError::InvalidEncoding)?;
+    at(1_100);
+    let other = logger.start_trace("other")?;
+    at(1_200);
+    let failed = other.fail("boom")?.ok_or(ScoreError::InvalidEncoding)?;
 
     // Decode a genuine `.failed` bookend and retarget it at the victim's root span.
     let mut forged =
         AuditEvent::from_canonical_bytes(&failed.open_event(None)?.to_canonical_bytes()?)?
             .with_span(victim_id, root_span_id(victim_id), None);
     forged.action = "victim.failed".to_owned();
-    let written = logger
-        .log(&forged, 1_300)?
-        .ok_or(ScoreError::InvalidEncoding)?;
+    at(1_300);
+    let written = logger.log(&forged)?.ok_or(ScoreError::InvalidEncoding)?;
     assert_eq!(written.open_event(None)?.bookend(), None);
-    let _ = logger.log_signed_by(&forged, &seeded_signer(9), 1_400)?;
+    at(1_400);
+    logger.log_signed_by(&forged, &seeded_signer(9))?;
 
     let summary = summary_of(&hot, victim_id)?;
     assert_eq!(summary.status, TraceStatus::InProgress);
     assert_eq!(summary.failure_reason, None);
-    let _ = victim.finish(1_500)?;
+    at(1_500);
+    victim.finish()?;
     assert_eq!(summary_of(&hot, victim_id)?.status, TraceStatus::Completed);
     Ok(())
 }
@@ -1538,19 +1514,20 @@ fn oversized_trace_target_is_rejected_before_any_bookend() -> Result<(), ScoreEr
     let fits = "x".repeat(MAX_TRACE_TARGET_BYTES);
 
     for (kind, id) in [(long.as_str(), "doc-1"), ("document", long.as_str())] {
-        let started = logger.trace("job").with_target(kind, id).start(1_000);
+        at(1_000);
+        let started = logger.trace("job").with_target(kind, id).start();
         assert!(matches!(started, Err(ScoreError::Config(_))));
     }
+    at(2_000);
     let root = logger
         .trace("job")
         .with_target(fits.as_str(), fits.as_str())
-        .start(2_000)?;
+        .start()?;
     let child = AuditEvent::new(AuditSeverity::Info, "job.step").with_target("document", &long);
-    assert!(matches!(
-        root.log(&child, 2_100),
-        Err(ScoreError::Config(_))
-    ));
-    let _ = root.finish(2_200)?;
+    at(2_100);
+    assert!(matches!(root.log(&child), Err(ScoreError::Config(_))));
+    at(2_200);
+    root.finish()?;
 
     // Only the accepted trace reached storage; nothing was written for the rejected ones,
     // including no `.abandoned` bookend when their handles were dropped.
@@ -1565,30 +1542,39 @@ fn span_below_minimum_severity_is_recorded_entirely_or_not_at_all() -> Result<()
     let entries = || hot.list_entries(LOG);
 
     // Suppressed span: no start, so no orphan terminal event either, on failure or on drop.
-    let quiet = logger.start_trace("quiet.job", 1_000)?;
+    at(1_000);
+    let quiet = logger.start_trace("quiet.job")?;
     assert!(!quiet.is_recorded());
-    assert!(quiet.fail("boom", 1_100)?.is_none());
-    drop(logger.start_trace("quiet.dropped", 1_200)?);
+    at(1_100);
+    assert!(quiet.fail("boom")?.is_none());
+    at(1_200);
+    drop(logger.start_trace("quiet.dropped")?);
     assert_eq!(entries()?.len(), 0);
 
     // Recorded span: both bookends are written.
+    at(2_000);
     let root = logger
         .trace("loud.job")
         .with_severity(AuditSeverity::Notice)
-        .start(2_000)?;
+        .start()?;
     assert!(root.is_recorded());
     // A suppressed child is transparent: its own children hang off the recorded ancestor.
-    let hidden = root.start_span("loud.detail", 2_100)?;
+    at(2_100);
+    let hidden = root.start_span("loud.detail")?;
     assert!(!hidden.is_recorded());
     assert_eq!(hidden.span_id(), root.span_id());
+    at(2_200);
     let visible = hidden
         .span("loud.important")
         .with_severity(AuditSeverity::Warning)
-        .start(2_200)?;
+        .start()?;
     assert_eq!(visible.parent_span_id(), Some(root.span_id()));
-    let _ = visible.finish(2_300)?;
-    assert!(hidden.finish(2_400)?.is_none());
-    let _ = root.finish(2_500)?;
+    at(2_300);
+    visible.finish()?;
+    at(2_400);
+    assert!(hidden.finish()?.is_none());
+    at(2_500);
+    root.finish()?;
 
     let actions: Vec<String> = entries()?
         .iter()
@@ -1616,7 +1602,7 @@ fn trace_query_skips_unreadable_entries_caps_the_scan_and_searches_cold_bundles(
     let audit_key = || EncryptionKey::from_bytes(key_bytes);
     let hot = Arc::new(MemoryAuditSink::new());
     let cold = MemoryColdBundleStore::new();
-    let logger = ScoreLogger::builder(LOG, seeded_signer(7))
+    let logger = builder(LOG, seeded_signer(7))
         .encrypted_with(audit_key())
         .write_to(Arc::clone(&hot) as Arc<dyn AuditSink>)
         .with_retention(daily_policy(365))
@@ -1624,18 +1610,22 @@ fn trace_query_skips_unreadable_entries_caps_the_scan_and_searches_cold_bundles(
     let vk = logger.verifying_key();
     let resolve = move |kid| (kid == vk.key_id()).then_some(vk);
 
-    let trace = logger.start_trace("sync.pass", DAY_MS)?;
+    at(DAY_MS);
+    let trace = logger.start_trace("sync.pass")?;
     let trace_id = trace.trace_id();
-    let _ = trace.info("sync.step", DAY_MS + 1)?;
-    let tail = logger
-        .attach_span(trace.context(), "sync.tail")
-        .start(9 * DAY_MS)?;
-    let _ = tail.finish(9 * DAY_MS + 1)?;
-    let _ = trace.finish(9 * DAY_MS + 2)?;
+    at(DAY_MS + 1);
+    trace.info("sync.step")?;
+    at(9 * DAY_MS);
+    let tail = logger.attach_span(trace.context(), "sync.tail").start()?;
+    at(9 * DAY_MS + 1);
+    tail.finish()?;
+    at(9 * DAY_MS + 2);
+    trace.finish()?;
     let key = audit_key();
 
     // Compaction moves the first two entries (including the root start) to cold storage.
-    let report = logger.compact_and_prune(hot.as_ref(), &cold, 9 * DAY_MS + 3)?;
+    at(9 * DAY_MS + 3);
+    let report = logger.compact_and_prune(hot.as_ref(), &cold)?;
     assert_eq!(report.bundled_entries, 2);
     let hot_only = AuditQuery::new(hot.as_ref(), LOG)
         .with_decryption_key(&key)
@@ -1726,49 +1716,55 @@ fn trace_inputs_are_bounded_failure_text_is_redacted_and_actor_crosses_attach()
     let (hot, logger) = plaintext_trace_logger(AuditSeverity::Info)?;
     let alice = UserId::from_bytes([0x31; 16]);
 
+    at(1);
     assert!(matches!(
-        logger.start_trace("n".repeat(MAX_TRACE_NAME_BYTES + 1), 1),
+        logger.start_trace("n".repeat(MAX_TRACE_NAME_BYTES + 1)),
         Err(ScoreError::Config(_))
     ));
+    at(1);
     assert!(matches!(
-        logger.trace("job").with_attr("k".repeat(65), "v").start(1),
+        logger.trace("job").with_attr("k".repeat(65), "v").start(),
         Err(ScoreError::Config(_))
     ));
     let mut crowded = logger.trace("job");
     for idx in 0..33 {
         crowded = crowded.with_attr(format!("k{idx}"), "v");
     }
-    assert!(matches!(crowded.start(1), Err(ScoreError::Config(_))));
+    at(1);
+    assert!(matches!(crowded.start(), Err(ScoreError::Config(_))));
     assert_eq!(hot.list_entries(LOG)?.len(), 0);
 
+    at(10);
     let root = logger
         .trace("n".repeat(MAX_TRACE_NAME_BYTES))
         .with_actor_user(alice)
         .with_attr("blob", "é".repeat(2_000))
-        .start(10)?;
+        .start()?;
     let trace_id = root.trace_id();
     let started = hot.list_entries(LOG)?[0].open_event(None)?;
     let blob = &started.attributes["blob"];
     assert!(blob.len() <= MAX_TRACE_ATTR_VALUE_BYTES);
     assert!(blob.ends_with("...[truncated]"));
+    at(11);
     assert!(matches!(
-        root.log(
-            &AuditEvent::new(AuditSeverity::Info, "a".repeat(MAX_TRACE_NAME_BYTES + 1)),
-            11
-        ),
+        root.log(&AuditEvent::new(
+            AuditSeverity::Info,
+            "a".repeat(MAX_TRACE_NAME_BYTES + 1)
+        )),
         Err(ScoreError::Config(_))
     ));
 
     // A span attached from a bare context (another thread or process) keeps the actor.
-    let remote = logger
-        .attach_span(root.context(), "remote.step")
-        .start(20)?;
+    at(20);
+    let remote = logger.attach_span(root.context(), "remote.step").start()?;
     assert_eq!(remote.context().actor_user, Some(alice));
-    let remote_done = remote.finish(21)?.ok_or(ScoreError::InvalidEncoding)?;
+    at(21);
+    let remote_done = remote.finish()?.ok_or(ScoreError::InvalidEncoding)?;
     assert_eq!(remote_done.open_event(None)?.actor_user, Some(alice));
 
     let secret = format!("token=hunter2 {}", "x".repeat(4_000));
-    let _ = root.fail(secret, 30)?;
+    at(30);
+    root.fail(secret)?;
     let summary = summary_of(&hot, trace_id)?;
     assert_eq!(summary.status, TraceStatus::Failed);
     let reason = summary.failure_reason.clone().unwrap_or_default();
@@ -1780,19 +1776,23 @@ fn trace_inputs_are_bounded_failure_text_is_redacted_and_actor_crosses_attach()
     assert!(debug.contains("<redacted>"));
 
     // A code records the failure without any free-form text.
-    let coded = logger.start_trace("coded", 40)?;
+    at(40);
+    let coded = logger.start_trace("coded")?;
     let coded_id = coded.trace_id();
-    let _ = coded.fail_with_code("relay_unreachable", 41)?;
+    at(41);
+    coded.fail_with_code("relay_unreachable")?;
     let coded_summary = summary_of(&hot, coded_id)?;
     assert_eq!(
         coded_summary.failure_code.as_deref(),
         Some("relay_unreachable")
     );
     assert_eq!(coded_summary.failure_reason, None);
+    at(50);
+    at(51);
     assert!(matches!(
         logger
-            .start_trace("coded.bad", 50)?
-            .fail_with_code("has spaces and text", 51),
+            .start_trace("coded.bad")?
+            .fail_with_code("has spaces and text"),
         Err(ScoreError::Config(_))
     ));
     Ok(())
@@ -1854,28 +1854,32 @@ fn trace_context_has_a_fixed_validated_byte_encoding() -> Result<(), ScoreError>
 #[test]
 fn logged_timestamps_never_go_backwards_after_a_clock_reset() -> Result<(), ScoreError> {
     let hot = Arc::new(MemoryAuditSink::new());
-    let logger = ScoreLogger::builder(LOG, seeded_signer(5))
+    let logger = builder(LOG, seeded_signer(5))
         .allow_plaintext_opt_in()
         .write_to(Arc::clone(&hot) as Arc<dyn AuditSink>)
         .build()?;
-    let _ = logger.info("before.reset", 100 * DAY_MS)?;
+    at(100 * DAY_MS);
+    logger.info("before.reset")?;
+    at(1_000);
     let reset = logger
-        .info("after.reset", 1_000)?
+        .info("after.reset")?
         .ok_or(ScoreError::InvalidEncoding)?;
     assert_eq!(reset.timestamp_ms, 100 * DAY_MS);
+    at(101 * DAY_MS);
     let later = logger
-        .info("clock.fixed", 101 * DAY_MS)?
+        .info("clock.fixed")?
         .ok_or(ScoreError::InvalidEncoding)?;
     assert_eq!(later.timestamp_ms, 101 * DAY_MS);
 
     // A resumed logger continues from the stored entry's timestamp.
-    let resumed = ScoreLogger::builder(LOG, seeded_signer(5))
+    let resumed = builder(LOG, seeded_signer(5))
         .allow_plaintext_opt_in()
         .write_to(Arc::clone(&hot) as Arc<dyn AuditSink>)
         .resume_from(hot.as_ref())?
         .build()?;
+    at(2_000);
     let after_resume = resumed
-        .info("after.resume", 2_000)?
+        .info("after.resume")?
         .ok_or(ScoreError::InvalidEncoding)?;
     assert_eq!(after_resume.timestamp_ms, 101 * DAY_MS);
 
@@ -1946,5 +1950,26 @@ fn repeated_signed_thinning_with_the_same_policy_removes_nothing_more() -> Resul
         assert_eq!(again.cold_continuity_error, None);
         assert_eq!(cold.list_bundles(LOG)?.len(), kept);
     }
+    Ok(())
+}
+
+/// A trace left open for a while is recorded as abandoned when it is dropped, not when it was
+/// last used.
+#[test]
+fn a_dropped_trace_ends_at_the_time_of_the_drop() -> Result<(), ScoreError> {
+    let hot = Arc::new(MemoryAuditSink::new());
+    let logger = builder(LOG, SigningKey::generate()?)
+        .allow_plaintext_opt_in()
+        .write_to(hot.clone())
+        .build()?;
+    at(1_000);
+    let trace = logger.start_trace("job")?;
+    let id = trace.trace_id();
+    trace.info("job.step")?;
+    at(9_000);
+    drop(trace);
+    let summary = summary_of(&hot, id)?;
+    assert_eq!(summary.status, score::TraceStatus::Abandoned);
+    assert_eq!(summary.duration_ms, Some(8_000));
     Ok(())
 }

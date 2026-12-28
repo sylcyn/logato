@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use score::{
     ArchiveSettings, AuditEvent, AuditSeverity, EncryptionKey, Keys, LogId, RetentionPolicy, Score,
-    ScoreError, ScoreLogger, Settings, SettingsLimits, SigningKey, SqliteAuditSink, UserId,
+    ScoreError, ScoreLogger, Settings, SettingsLimits, SigningKey, SqliteAuditSink, TraceStatus,
+    UserId,
 };
 
 /// A folder that is removed when the test ends.
@@ -135,13 +136,19 @@ fn two_logs_share_a_file_without_mixing() -> Result<(), ScoreError> {
 fn archiving_keeps_the_log_valid_and_open() -> Result<(), ScoreError> {
     let folder = Folder::new("archive");
     let saved = Keys::generate()?.to_bytes();
-    let log = Score::open(folder.db(), "app", Keys::from_bytes(&saved))?;
     // Two entries from long ago, then one from now.
-    for (action, at) in [("old.one", 1_000), ("old.two", 2_000)] {
-        let _ = log
-            .logger()
-            .log(&AuditEvent::new(AuditSeverity::Info, action), at)?;
-    }
+    let (mut seed, mut key) = ([0; 32], [0; 32]);
+    seed.copy_from_slice(&saved[..32]);
+    key.copy_from_slice(&saved[32..]);
+    let old = ScoreLogger::builder(LogId::named("app"), SigningKey::from_seed(seed))
+        .encrypted_with(EncryptionKey::from_bytes(key))
+        .with_clock(|| 1_000)
+        .write_to(Arc::new(SqliteAuditSink::open_file(folder.db())?))
+        .build()?;
+    old.info("old.one")?;
+    old.info("old.two")?;
+    drop(old);
+    let log = Score::open(folder.db(), "app", Keys::from_bytes(&saved))?;
     log.info("new")?;
     let policy = RetentionPolicy::builder()
         .min_hot_age_days(1)
@@ -186,7 +193,7 @@ fn an_unknown_signer_is_refused_instead_of_breaking_the_log() -> Result<(), Scor
     log.info("one")?;
     let event = AuditEvent::new(AuditSeverity::Info, "two");
     let stranger = SigningKey::generate()?;
-    assert!(log.logger().log_signed_by(&event, &stranger, 1).is_err());
+    assert!(log.logger().log_signed_by(&event, &stranger).is_err());
     assert_eq!(log.verify()?.tip_seq, 1);
     drop(log);
     Score::open(folder.db(), "app", Keys::from_bytes(&saved))?;
@@ -290,9 +297,9 @@ fn a_shared_connection_keeps_its_settings_and_refuses_open_transactions() -> Res
         .write_to(sink)
         .build()?;
     run("BEGIN;")?;
-    assert!(logger.info("inside", 1).is_err());
+    assert!(logger.info("inside").is_err());
     run("ROLLBACK;")?;
-    logger.info("after", 2)?;
+    logger.info("after")?;
     assert_eq!(logger.head_anchor()?.seq, 1);
     Ok(())
 }
@@ -512,4 +519,92 @@ fn settings_files_are_read_strictly() {
         assert_ne!(changed, full);
         assert!(read(&changed).is_err(), "{changed}");
     }
+}
+
+#[test]
+fn every_shorthand_records_its_severity_at_the_current_time() -> Result<(), ScoreError> {
+    let log = Score::in_memory("app", Keys::generate()?)?;
+    let now = || {
+        std::time::UNIX_EPOCH
+            .elapsed()
+            .map_or(0, |since| since.as_millis())
+    };
+    let before = now();
+    log.debug("a")?;
+    log.info("b")?;
+    log.notice("c")?;
+    log.warn("d")?;
+    log.critical("e")?;
+    let after = now();
+    let records = log.query().to_vec()?;
+    let recorded: Vec<_> = records
+        .iter()
+        .filter_map(|record| {
+            Some((
+                record.event.as_ref()?.severity,
+                &*record.event.as_ref()?.action,
+            ))
+        })
+        .collect();
+    assert_eq!(
+        recorded,
+        [
+            (AuditSeverity::Debug, "a"),
+            (AuditSeverity::Info, "b"),
+            (AuditSeverity::Notice, "c"),
+            (AuditSeverity::Warning, "d"),
+            (AuditSeverity::Critical, "e"),
+        ]
+    );
+    for record in &records {
+        let at = u128::from(record.entry.timestamp_ms);
+        assert!(before <= at && at <= after);
+    }
+
+    let job = log.start_trace("import")?;
+    let id = job.trace_id();
+    job.info("import.file_read")?;
+    job.finish()?;
+    let summary = log.query().trace_summary(id)?;
+    assert_eq!(summary.map(|s| s.status), Some(TraceStatus::Completed));
+    Ok(())
+}
+
+#[test]
+fn a_scope_adds_its_details_and_events_keep_their_own() -> Result<(), ScoreError> {
+    let log = Score::in_memory("app", Keys::generate()?)?;
+    let (ada, sam) = (UserId::from_bytes([1; 16]), UserId::from_bytes([2; 16]));
+    let tenant = log.scope().with_attr("tenant", "acme");
+    let request = tenant
+        .clone()
+        .with_attr("request", "r1")
+        .with_actor_user(ada);
+    request.info("invoice.viewed")?;
+    request.record(
+        &AuditEvent::warn("invoice.deleted")
+            .with_actor_user(sam)
+            .with_attr("request", "own"),
+    )?;
+    tenant.info("report.sent")?;
+    log.info("app.stopped")?;
+
+    let records = log.query().to_vec()?;
+    let details: Vec<_> = records
+        .iter()
+        .filter_map(|record| record.event.as_ref())
+        .map(|event| {
+            let attr = |key| event.attributes.get(key).map(String::as_str);
+            (event.actor_user, attr("tenant"), attr("request"))
+        })
+        .collect();
+    assert_eq!(
+        details,
+        [
+            (Some(ada), Some("acme"), Some("r1")),
+            (Some(sam), Some("acme"), Some("own")),
+            (None, Some("acme"), None),
+            (None, None, None),
+        ]
+    );
+    Ok(())
 }

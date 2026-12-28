@@ -25,14 +25,14 @@ supported on Windows and Unix systems.
 ## Use
 
 ```rust
-use score::{AuditEvent, AuditSeverity, Keys, Score};
+use score::{AuditEvent, Keys, Score};
 
 let keys = Keys::generate()?; // First run only. See "Keep the keys".
 let log = Score::open("data/audit.db", "my-app", keys)?;
 
 log.info("backup.completed")?;
 log.record(
-    &AuditEvent::new(AuditSeverity::Warning, "login.failed")
+    &AuditEvent::warn("login.failed")
         .with_target("account", "sam")
         .with_attr("reason", "bad password"),
 )?;
@@ -46,6 +46,9 @@ log.verify()?;
 
 When `record` returns, the entry is on disk. Share one `Score` between threads, and open
 each log only once at a time.
+
+The severities are `debug`, `info`, `notice`, `warn` and `critical`. Log only an action's name with
+`log.warn(...)`, or add details with `AuditEvent::warn(...)` and `record`.
 
 Run the full example with `cargo run --example quickstart`.
 
@@ -94,6 +97,18 @@ which are never deleted. `cold_continuity_error` is set when an archive is missi
 the end. A missing *oldest* archive looks like an expired one and is not reported.
 
 Searches cover the database only. Add `.with_cold_bundles(...)` to search the archive too.
+
+### Add the same details to several events
+
+A scope adds them to everything recorded through it:
+
+```rust
+let request = log.scope().with_attr("tenant", "acme").with_actor_user(user);
+request.info("invoice.viewed")?;
+request.record(&AuditEvent::warn("invoice.deleted").with_target("invoice", "42"))?;
+```
+
+An event's own details win over the scope's. Scopes do not apply to traces.
 
 ### Share one log across the program
 
@@ -146,9 +161,9 @@ Whoever can edit this file can weaken the log, so:
 A trace links the entries of one job and records how it ended:
 
 ```rust
-let job = log.logger().start_trace("import", now_ms)?;
-job.info("import.file_read", now_ms)?;
-job.finish(now_ms)?;
+let job = log.start_trace("import")?;
+job.info("import.file_read")?;
+job.finish()?;
 ```
 
 `log.query().where_trace(id)` returns its entries and `log.query().trace_summary(id)` its result.
@@ -159,16 +174,19 @@ that write fails you are not told.
 ## Go further
 
 `ScoreLogger` is the full logger underneath. Use it to write to several destinations, let
-several people sign their own entries, write from a background thread, use your own storage or set
-timestamps yourself:
+several people sign their own entries, write from a background thread, or use your own storage or
+clock:
 
 ```rust
 let logger = ScoreLogger::builder(LogId::named("my-app"), SigningKey::generate()?)
     .encrypted_with(EncryptionKey::generate()?)
     .write_to(Arc::new(MemoryAuditSink::new()))
     .build()?;
-logger.info("worker.started", now_ms)?;
+logger.info("worker.started")?;
 ```
+
+It reads the system clock. Set another with `with_clock`, for example in tests. A browser has no
+system clock that Score can read, so `with_clock` is required there.
 
 With `write_to_async`, a logging call returns before the entry is stored. Call `close_and_flush`
 before the program ends and check its result. A logger that is only dropped still writes what is

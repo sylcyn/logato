@@ -1,7 +1,7 @@
 //! Keeps a log in a file, reopens it and checks it. Run with
 //! `cargo run --example quickstart`.
 
-use score::{AuditEvent, AuditSeverity, Keys, Score, ScoreError};
+use score::{AuditEvent, Keys, Score, ScoreError};
 
 fn main() -> Result<(), ScoreError> {
     let folder = std::env::temp_dir().join(format!("score-quickstart-{}", std::process::id()));
@@ -13,7 +13,7 @@ fn main() -> Result<(), ScoreError> {
     let log = Score::open(&path, "my-app", Keys::from_bytes(&saved))?;
     log.info("app.started")?;
     log.record(
-        &AuditEvent::new(AuditSeverity::Warning, "login.failed")
+        &AuditEvent::warn("login.failed")
             .with_target("account", "sam")
             .with_attr("reason", "bad password"),
     )?;

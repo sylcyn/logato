@@ -6,7 +6,7 @@
 
 use std::sync::OnceLock;
 
-use score::{AuditEvent, AuditSeverity, Keys, Score, ScoreError};
+use score::{AuditEvent, Keys, Score, ScoreError};
 
 static AUDIT: OnceLock<Score> = OnceLock::new();
 
@@ -18,9 +18,7 @@ fn audit() -> Result<&'static Score, ScoreError> {
 }
 
 fn sign_in(user: &str) -> Result<(), ScoreError> {
-    audit()?.record(
-        &AuditEvent::new(AuditSeverity::Info, "login.succeeded").with_target("account", user),
-    )
+    audit()?.record(&AuditEvent::info("login.succeeded").with_target("account", user))
 }
 
 fn main() -> Result<(), ScoreError> {

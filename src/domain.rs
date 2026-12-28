@@ -119,6 +119,37 @@ impl SpanBookend {
     }
 }
 
+/// Adds one method for each severity that logs an action by its name alone.
+macro_rules! shorthands {
+    ($log:ident -> $out:ty) => {
+        /// Logs a `Debug` action by name.
+        pub fn debug(&self, action: impl Into<String>) -> Result<$out, ScoreError> {
+            self.$log(&AuditEvent::debug(action))
+        }
+
+        /// Logs an ordinary action by name, such as `"backup.completed"`.
+        pub fn info(&self, action: impl Into<String>) -> Result<$out, ScoreError> {
+            self.$log(&AuditEvent::info(action))
+        }
+
+        /// Logs an important but expected action by name, such as `"billing.invoice.exported"`.
+        pub fn notice(&self, action: impl Into<String>) -> Result<$out, ScoreError> {
+            self.$log(&AuditEvent::notice(action))
+        }
+
+        /// Logs a suspicious or sensitive action by name, such as `"login.failed"`.
+        pub fn warn(&self, action: impl Into<String>) -> Result<$out, ScoreError> {
+            self.$log(&AuditEvent::warn(action))
+        }
+
+        /// Logs an action that needs attention at once by name, such as `"keys.exported"`.
+        pub fn critical(&self, action: impl Into<String>) -> Result<$out, ScoreError> {
+            self.$log(&AuditEvent::critical(action))
+        }
+    };
+}
+pub(crate) use shorthands;
+
 /// Extensible structured audit event for any application.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditEvent {
@@ -162,6 +193,31 @@ impl AuditEvent {
             parent_span_id: None,
             bookend: None,
         }
+    }
+
+    /// An event for diagnosing problems.
+    pub fn debug(action: impl Into<String>) -> Self {
+        Self::new(AuditSeverity::Debug, action)
+    }
+
+    /// An ordinary event, such as `"backup.completed"`.
+    pub fn info(action: impl Into<String>) -> Self {
+        Self::new(AuditSeverity::Info, action)
+    }
+
+    /// An important but expected event, such as `"billing.invoice.exported"`.
+    pub fn notice(action: impl Into<String>) -> Self {
+        Self::new(AuditSeverity::Notice, action)
+    }
+
+    /// A suspicious or sensitive event, such as `"login.failed"`.
+    pub fn warn(action: impl Into<String>) -> Self {
+        Self::new(AuditSeverity::Warning, action)
+    }
+
+    /// An event that needs attention at once, such as `"keys.exported"`.
+    pub fn critical(action: impl Into<String>) -> Self {
+        Self::new(AuditSeverity::Critical, action)
     }
 
     /// Returns the span lifecycle marker when this is an automatic span bookend event.

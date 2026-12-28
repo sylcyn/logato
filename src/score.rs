@@ -1,24 +1,26 @@
 //! The front door: one encrypted, signed log in one `SQLite` file.
 
 use core::fmt;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use zeroize::Zeroizing;
 
 use crate::crypto::{EncryptionKey, SigningKey, VerifyingKey};
 use crate::domain::{
-    AuditChainTip, AuditEvent, AuditSeverity, ChainAnchor, verify_audit_chain, verify_no_rollback,
+    AuditChainTip, AuditEvent, AuditSeverity, ChainAnchor, shorthands, verify_audit_chain,
+    verify_no_rollback,
 };
 use crate::error::ScoreError;
-use crate::id::LogId;
+use crate::id::{LogId, UserId};
 use crate::logger::ScoreLogger;
 use crate::query::AuditQuery;
 use crate::retention::{RetentionPolicy, RetentionReport};
 use crate::settings::{Settings, SettingsLimits};
 use crate::sinks::sqlite::SqliteAuditSink;
 use crate::sinks::{FileColdBundleStore, HotAuditStore};
+use crate::trace::AuditTrace;
 
 /// The two secrets of a log: one signs entries, the other encrypts them.
 ///
@@ -157,17 +159,24 @@ impl Score {
 
     /// Records `event` now. When this returns, the entry is in the database.
     pub fn record(&self, event: &AuditEvent) -> Result<(), ScoreError> {
-        self.logger.log(event, now_ms()?).map(drop)
+        self.logger.log(event).map(drop)
     }
 
-    /// Records an ordinary action by name, such as `"backup.completed"`.
-    pub fn info(&self, action: &str) -> Result<(), ScoreError> {
-        self.record(&AuditEvent::new(AuditSeverity::Info, action))
+    shorthands!(record -> ());
+
+    /// Starts recording one job, writing `<name>.started`. End it with
+    /// [`AuditTrace::finish`] or [`AuditTrace::fail`].
+    pub fn start_trace(&self, name: impl Into<String>) -> Result<AuditTrace<'_>, ScoreError> {
+        self.logger.start_trace(name)
     }
 
-    /// Records a suspicious or sensitive action by name, such as `"login.failed"`.
-    pub fn warn(&self, action: &str) -> Result<(), ScoreError> {
-        self.record(&AuditEvent::new(AuditSeverity::Warning, action))
+    /// Starts a [`Scope`], which adds the same details to several events.
+    pub const fn scope(&self) -> Scope<'_> {
+        Scope {
+            log: self,
+            actor_user: None,
+            attributes: BTreeMap::new(),
+        }
     }
 
     /// Searches the log. Results are decrypted.
@@ -225,14 +234,54 @@ impl Score {
             &*self.store,
             &FileColdBundleStore::open_dir(folder)?,
             |_| None,
-            now_ms()?,
         )
     }
 
-    /// The full logger, for traces and explicit timestamps.
+    /// The full logger, for traces with details and entries signed by someone else.
     pub const fn logger(&self) -> &ScoreLogger {
         &self.logger
     }
+}
+
+/// A [`Score`] that adds the same details to every event recorded through it, such as the
+/// request or customer it belongs to.
+///
+/// An event's own actor and attributes win over the scope's.
+#[derive(Clone, Debug)]
+#[must_use = "a scope records nothing by itself"]
+pub struct Scope<'a> {
+    log: &'a Score,
+    actor_user: Option<UserId>,
+    attributes: BTreeMap<String, String>,
+}
+
+impl Scope<'_> {
+    /// Adds an attribute to each event that does not have one named `key`.
+    pub fn with_attr(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.attributes.insert(key.into(), value.into());
+        self
+    }
+
+    /// Names who acted, for each event that does not say.
+    pub const fn with_actor_user(mut self, user: UserId) -> Self {
+        self.actor_user = Some(user);
+        self
+    }
+
+    /// Records `event` with this scope's details. See [`Score::record`].
+    pub fn record(&self, event: &AuditEvent) -> Result<(), ScoreError> {
+        let mut event = event.clone();
+        event.actor_user = event.actor_user.or(self.actor_user);
+        for (key, value) in &self.attributes {
+            event
+                .attributes
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
+        }
+        self.log.record(&event)
+    }
+
+    shorthands!(record -> ());
 }
 
 impl fmt::Debug for Score {
@@ -241,12 +290,4 @@ impl fmt::Debug for Score {
             .field("log", &self.log)
             .finish_non_exhaustive()
     }
-}
-
-fn now_ms() -> Result<u64, ScoreError> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|now| u64::try_from(now.as_millis()).ok())
-        .ok_or_else(|| ScoreError::Config("the system clock is before 1970".to_owned()))
 }

@@ -10,10 +10,9 @@
 
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::crypto::{SigningKey, hash, random};
-use crate::domain::{AuditEvent, AuditSeverity, SignedAuditEntry, SpanBookend};
+use crate::domain::{AuditEvent, AuditSeverity, SignedAuditEntry, SpanBookend, shorthands};
 use crate::error::ScoreError;
 use crate::id::{DeviceId, SpanId, TraceId, UserId};
 use crate::logger::ScoreLogger;
@@ -374,7 +373,7 @@ impl<'a> AuditTraceBuilder<'a> {
         self
     }
 
-    /// Starts the trace/span, automatically logging `<name>.started` at `now_ms`.
+    /// Starts the trace/span, automatically logging `<name>.started`.
     ///
     /// Whether the span is recorded is decided here, once, by comparing its severity with the
     /// logger's minimum severity:
@@ -386,7 +385,7 @@ impl<'a> AuditTraceBuilder<'a> {
     ///   their own severity as usual.
     ///
     /// Fails if `name` is empty or longer than [`MAX_TRACE_NAME_BYTES`].
-    pub fn start(self, now_ms: u64) -> Result<AuditTrace<'a>, ScoreError> {
+    pub fn start(self) -> Result<AuditTrace<'a>, ScoreError> {
         if self.name.trim().is_empty() {
             return Err(ScoreError::Config(
                 "trace or span name must not be empty".to_owned(),
@@ -397,6 +396,7 @@ impl<'a> AuditTraceBuilder<'a> {
                 "trace or span name exceeds {MAX_TRACE_NAME_BYTES} bytes"
             )));
         }
+        let now_ms = self.logger.now()?;
         let recorded = self.severity >= self.logger.minimum_severity();
         let mut context = match self.mode {
             ContextMode::NewRoot => TraceContext::new_root()?,
@@ -416,7 +416,6 @@ impl<'a> AuditTraceBuilder<'a> {
             target_kind: self.target_kind,
             target_id: self.target_id,
             started_at_ms: now_ms,
-            last_seen_ms: AtomicU64::new(now_ms),
             recorded,
             closed: !recorded,
         };
@@ -445,8 +444,7 @@ impl<'a> AuditTraceBuilder<'a> {
 /// terminal bookend event.
 ///
 /// Dropping a recorded handle that was never closed (an early `?` return, a panic) writes a
-/// best-effort `<name>.abandoned` bookend, timestamped with the latest time this handle saw, so
-/// the trace does not stay in progress forever. Errors while writing it are ignored.
+/// best-effort `<name>.abandoned` bookend, so the trace does not stay in progress forever. Errors while writing it are ignored.
 #[must_use = "dropping a trace handle without finishing it records the span as abandoned"]
 pub struct AuditTrace<'a> {
     logger: &'a ScoreLogger,
@@ -456,7 +454,6 @@ pub struct AuditTrace<'a> {
     target_kind: Option<String>,
     target_id: Option<String>,
     started_at_ms: u64,
-    last_seen_ms: AtomicU64,
     recorded: bool,
     closed: bool,
 }
@@ -505,12 +502,8 @@ impl<'a> AuditTrace<'a> {
     }
 
     /// Shorthand that immediately starts a nested child span and emits `<name>.started`.
-    pub fn start_span(
-        &self,
-        name: impl Into<String>,
-        now_ms: u64,
-    ) -> Result<AuditTrace<'a>, ScoreError> {
-        self.span(name).start(now_ms)
+    pub fn start_span(&self, name: impl Into<String>) -> Result<AuditTrace<'a>, ScoreError> {
+        self.span(name).start()
     }
 
     fn enrich_event(&self, event: &AuditEvent) -> AuditEvent {
@@ -530,14 +523,9 @@ impl<'a> AuditTrace<'a> {
     /// The event must respect the trace size limits ([`MAX_TRACE_NAME_BYTES`] for its action,
     /// [`MAX_TRACE_TARGET_BYTES`], [`MAX_TRACE_ATTRS_PER_EVENT`], [`MAX_TRACE_ATTR_KEY_BYTES`]);
     /// attribute values longer than [`MAX_TRACE_ATTR_VALUE_BYTES`] are truncated.
-    pub fn log(
-        &self,
-        event: &AuditEvent,
-        now_ms: u64,
-    ) -> Result<Option<SignedAuditEntry>, ScoreError> {
-        self.last_seen_ms.fetch_max(now_ms, Ordering::Relaxed);
+    pub fn log(&self, event: &AuditEvent) -> Result<Option<SignedAuditEntry>, ScoreError> {
         let enriched = self.enrich_event(event);
-        self.logger.log(&enriched, now_ms)
+        self.logger.log(&enriched)
     }
 
     /// Logs an [`AuditEvent`] stamped with this trace/span context and signed by `actor_signer`.
@@ -545,57 +533,12 @@ impl<'a> AuditTrace<'a> {
         &self,
         event: &AuditEvent,
         actor_signer: &SigningKey,
-        now_ms: u64,
     ) -> Result<Option<SignedAuditEntry>, ScoreError> {
-        self.last_seen_ms.fetch_max(now_ms, Ordering::Relaxed);
         let enriched = self.enrich_event(event);
-        self.logger.log_signed_by(&enriched, actor_signer, now_ms)
+        self.logger.log_signed_by(&enriched, actor_signer)
     }
 
-    /// Shorthand logging a `Debug`-level event within this trace/span.
-    pub fn debug(
-        &self,
-        action: impl Into<String>,
-        now_ms: u64,
-    ) -> Result<Option<SignedAuditEntry>, ScoreError> {
-        self.log(&AuditEvent::new(AuditSeverity::Debug, action), now_ms)
-    }
-
-    /// Shorthand logging an `Info`-level event within this trace/span.
-    pub fn info(
-        &self,
-        action: impl Into<String>,
-        now_ms: u64,
-    ) -> Result<Option<SignedAuditEntry>, ScoreError> {
-        self.log(&AuditEvent::new(AuditSeverity::Info, action), now_ms)
-    }
-
-    /// Shorthand logging a `Notice`-level event within this trace/span.
-    pub fn notice(
-        &self,
-        action: impl Into<String>,
-        now_ms: u64,
-    ) -> Result<Option<SignedAuditEntry>, ScoreError> {
-        self.log(&AuditEvent::new(AuditSeverity::Notice, action), now_ms)
-    }
-
-    /// Shorthand logging a `Warning`-level event within this trace/span.
-    pub fn warn(
-        &self,
-        action: impl Into<String>,
-        now_ms: u64,
-    ) -> Result<Option<SignedAuditEntry>, ScoreError> {
-        self.log(&AuditEvent::new(AuditSeverity::Warning, action), now_ms)
-    }
-
-    /// Shorthand logging a `Critical`-level event within this trace/span.
-    pub fn critical(
-        &self,
-        action: impl Into<String>,
-        now_ms: u64,
-    ) -> Result<Option<SignedAuditEntry>, ScoreError> {
-        self.log(&AuditEvent::new(AuditSeverity::Critical, action), now_ms)
-    }
+    shorthands!(log -> Option<SignedAuditEntry>);
 
     fn build_bookend_event(
         &self,
@@ -631,11 +574,11 @@ impl<'a> AuditTrace<'a> {
         severity: AuditSeverity,
         bookend: SpanBookend,
         attr: Option<(&str, String)>,
-        now_ms: u64,
     ) -> Result<Option<SignedAuditEntry>, ScoreError> {
         if self.closed {
             return Ok(None);
         }
+        let now_ms = self.logger.now()?;
         let mut ev = self.build_bookend_event(severity, bookend, now_ms);
         if let Some((key, value)) = attr {
             ev = ev.with_attr(key, value);
@@ -657,15 +600,14 @@ impl<'a> AuditTrace<'a> {
     /// Returns `Ok(None)` for a suppressed span. If the bookend cannot be written the handle is
     /// consumed anyway and its drop records `<name>.abandoned` on a best-effort basis; use
     /// [`Self::try_finish`] to keep the handle and retry instead.
-    pub fn finish(mut self, now_ms: u64) -> Result<Option<SignedAuditEntry>, ScoreError> {
-        self.try_finish(now_ms)
+    pub fn finish(mut self) -> Result<Option<SignedAuditEntry>, ScoreError> {
+        self.try_finish()
     }
 
     /// Like [`Self::finish`], but borrows the handle so a failed write can be retried. Once it
     /// succeeds the span is closed and further closing calls return `Ok(None)`.
-    pub fn try_finish(&mut self, now_ms: u64) -> Result<Option<SignedAuditEntry>, ScoreError> {
-        self.last_seen_ms.fetch_max(now_ms, Ordering::Relaxed);
-        self.close(self.severity, SpanBookend::Completed, None, now_ms)
+    pub fn try_finish(&mut self) -> Result<Option<SignedAuditEntry>, ScoreError> {
+        self.close(self.severity, SpanBookend::Completed, None)
     }
 
     /// Closes this trace/span as failed (`Warning` severity), emitting `<name>.failed` with
@@ -678,24 +620,20 @@ impl<'a> AuditTrace<'a> {
     pub fn fail(
         mut self,
         reason: impl Into<String>,
-        now_ms: u64,
     ) -> Result<Option<SignedAuditEntry>, ScoreError> {
-        self.try_fail(reason, now_ms)
+        self.try_fail(reason)
     }
 
     /// Like [`Self::fail`], but borrows the handle so a failed write can be retried.
     pub fn try_fail(
         &mut self,
         reason: impl Into<String>,
-        now_ms: u64,
     ) -> Result<Option<SignedAuditEntry>, ScoreError> {
-        self.last_seen_ms.fetch_max(now_ms, Ordering::Relaxed);
         let reason = truncate_with_marker(&reason.into(), MAX_TRACE_FAILURE_REASON_BYTES);
         self.close(
             AuditSeverity::Warning,
             SpanBookend::Failed,
             Some(("error", reason)),
-            now_ms,
         )
     }
 
@@ -704,12 +642,7 @@ impl<'a> AuditTrace<'a> {
     ///
     /// `code` must be 1 to [`MAX_TRACE_FAILURE_CODE_BYTES`] bytes of ASCII letters, digits, `_`,
     /// `-`, `.` or `:`; anything else is rejected so free-form text cannot slip through.
-    pub fn fail_with_code(
-        mut self,
-        code: &str,
-        now_ms: u64,
-    ) -> Result<Option<SignedAuditEntry>, ScoreError> {
-        self.last_seen_ms.fetch_max(now_ms, Ordering::Relaxed);
+    pub fn fail_with_code(mut self, code: &str) -> Result<Option<SignedAuditEntry>, ScoreError> {
         let valid = !code.is_empty()
             && code.len() <= MAX_TRACE_FAILURE_CODE_BYTES
             && code
@@ -724,7 +657,6 @@ impl<'a> AuditTrace<'a> {
             AuditSeverity::Warning,
             SpanBookend::Failed,
             Some(("error_code", code.to_owned())),
-            now_ms,
         )
     }
 
@@ -734,15 +666,12 @@ impl<'a> AuditTrace<'a> {
     pub fn fail_critical(
         mut self,
         reason: impl Into<String>,
-        now_ms: u64,
     ) -> Result<Option<SignedAuditEntry>, ScoreError> {
-        self.last_seen_ms.fetch_max(now_ms, Ordering::Relaxed);
         let reason = truncate_with_marker(&reason.into(), MAX_TRACE_FAILURE_REASON_BYTES);
         self.close(
             AuditSeverity::Critical,
             SpanBookend::Failed,
             Some(("error", reason)),
-            now_ms,
         )
     }
 }
@@ -750,8 +679,7 @@ impl<'a> AuditTrace<'a> {
 impl Drop for AuditTrace<'_> {
     fn drop(&mut self) {
         if !self.closed {
-            let now_ms = self.last_seen_ms.load(Ordering::Relaxed);
-            let _ = self.close(AuditSeverity::Warning, SpanBookend::Abandoned, None, now_ms);
+            let _ = self.close(AuditSeverity::Warning, SpanBookend::Abandoned, None);
         }
     }
 }
