@@ -107,6 +107,9 @@ job.finish(now_ms)?;
 
 `log.query().where_trace(id)` returns its entries and `log.query().trace_summary(id)` its result.
 
+End every trace with `finish` or `fail`. One that is dropped early is recorded as abandoned, but if
+that write fails you are not told.
+
 ## Go further
 
 `ScoreLogger` is the full logger underneath. Use it to write to several destinations, let
@@ -119,6 +122,14 @@ let logger = ScoreLogger::builder(LogId::named("my-app"), SigningKey::generate()
     .write_to(Arc::new(MemoryAuditSink::new()))
     .build()?;
 logger.info("worker.started", now_ms)?;
+```
+
+With `write_to_async`, a logging call returns before the entry is stored. Call `close_and_flush`
+before the program ends and check its result. A logger that is only dropped still writes what is
+waiting, but hides any error:
+
+```rust
+logger.close_and_flush()?;
 ```
 
 Implement `AuditSink` to send entries elsewhere, or `HotAuditStore` to store them in your own

@@ -45,19 +45,19 @@ fn main() -> Result<(), ScoreError> {
     ScoreRegistry::register("ops", Arc::clone(&logger))?;
 
     // 2. Log via ambient ScoreRegistry, level shorthands, and admin-signed calls asynchronously.
-    let _ = ScoreRegistry::log_named(
+    ScoreRegistry::log_named(
         "ops",
         &AuditEvent::new(AuditSeverity::Warning, "auth.login_failed").with_attr("attempts", "3"),
         10 * DAY_MS,
     )?;
-    let _ = logger.log_signed_by(
+    logger.log_signed_by(
         &AuditEvent::new(AuditSeverity::Critical, "escrow.unwrapped")
             .with_actor_user(UserId::from_bytes([0xaa; 16]))
             .with_target("user", "bob"),
         &admin_kp,
         12 * DAY_MS,
     )?;
-    let _ = logger.notice("billing.invoice.exported", 55 * DAY_MS)?;
+    logger.notice("billing.invoice.exported", 55 * DAY_MS)?;
     ScoreRegistry::flush_all()?;
 
     // 3. Compact at day 56: entries older than 30 days move to immutable weekly cold bundles.
