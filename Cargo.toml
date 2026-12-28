@@ -1,6 +1,6 @@
 [package]
 name = "score"
-description = "A tamper-evident, encrypted audit log for Rust applications."
+description = "An encrypted, tamper-evident audit log for Rust applications, stored in a local SQLite file."
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.1"

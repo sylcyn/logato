@@ -1,12 +1,11 @@
 # Score
 
-Score is an audit log for Rust applications. It records who did what and when, encrypts every
-entry, and makes later changes to the log detectable.
+Score is an audit log for Rust applications. It records who did what and when, in one local SQLite
+file.
 
 - **Encrypted.** What happened, who did it and every detail are encrypted before they are stored.
-- **Tamper-evident.** Entries are signed and linked, so changing or reordering them shows. See
-  [Notice missing entries](#notice-missing-entries) for what removal needs.
-- **Local.** One `SQLite` file, no server and no async runtime.
+- **Tamper-evident.** Entries are signed and linked, so changes to the log can be found.
+- **Local.** No server and no async runtime.
 
 Score has not been independently audited.
 
@@ -19,8 +18,8 @@ Score is not on crates.io. Add it from GitHub and pin a commit:
 score = { git = "https://github.com/sylcyn/score", rev = "<commit>" }
 ```
 
-It needs Rust 1.100.1 or later. `SQLite` is compiled in, so building needs a C compiler. Files are
-supported on Windows and Unix systems.
+It needs Rust 1.100.1 or later and a C compiler, which builds SQLite. It runs on Windows and Unix
+systems.
 
 ## Use
 
@@ -45,19 +44,17 @@ for record in log.query().where_action_prefix("login.").to_vec()? {
 log.verify()?;
 ```
 
-When `record` returns, the entry is on disk. Share one `Score` between threads, and open
-each log only once at a time.
+- When a call returns without an error, the entry is on disk.
+- The severities are `debug`, `info`, `notice`, `warn` and `critical`.
+- An attribute is text, a whole number or a `bool`.
+- Share one `Score` between threads. Do not open the same log twice at once.
 
-The severities are `debug`, `info`, `notice`, `warn` and `critical`. Log only an action's name with
-`log.warn(...)`, or add details with `AuditEvent::warn(...)` and `record`. A detail's value can be
-text, a whole number or a `bool`.
-
-Run the full example with `cargo run --example quickstart`.
+Run a full example with `cargo run --example quickstart`.
 
 ### Keep the keys
 
-A log has two secrets, held together in `Keys`. Create them once and save the 64 bytes in a secret
-store such as the system keychain, never beside the log:
+Create the keys once and save their 64 bytes in a secret store such as the system keychain, never
+beside the log:
 
 ```rust
 // First run
@@ -71,8 +68,8 @@ Without the keys the log cannot be read or continued. There is no recovery.
 
 ### Notice missing entries
 
-`verify` finds entries that were changed, reordered or removed from the middle. Someone who removes
-the *newest* entries leaves a shorter log that is still valid. To notice that, keep the log's anchor
+`verify` finds entries that were changed, reordered or removed from the middle. If the *newest*
+entries are removed, what is left is still a valid log. To notice that, save the log's anchor
 somewhere else and open the log with it:
 
 ```rust
@@ -82,9 +79,40 @@ drop(log);
 let log = Score::open_at("data/audit.db", "my-app", keys, anchor)?;
 ```
 
+### Add details to several events
+
+A scope adds its details to everything recorded through it, but not to traces. A default is added to
+every entry, including those of traces:
+
+```rust
+let log = log.with_default_attr("version", "1.4.2");
+
+let request = log.scope().with_attr("tenant", "acme").with_actor_user(user);
+request.info("invoice.viewed")?;
+request.record(&AuditEvent::warn("invoice.deleted").with_target("invoice", "42"))?;
+```
+
+If a name repeats, the event's own detail wins, then the scope's, then the default.
+
+### Trace a job
+
+A trace links the entries of one job and records how it ended:
+
+```rust
+let job = log.start_trace("import")?;
+let id = job.trace_id();
+job.info("import.file_read")?;
+job.finish()?;
+
+let summary = log.query().trace_summary(id)?;
+```
+
+End every trace with `finish` or `fail`. One that is only dropped is recorded as abandoned, and you
+are not told if that write fails.
+
 ### Archive old entries
 
-`compact` moves old entries into signed files in a folder and deletes archives past their age limit:
+`compact` moves old entries into signed files and deletes archives past their age limit:
 
 ```rust
 let policy = RetentionPolicy::builder()
@@ -94,44 +122,32 @@ let policy = RetentionPolicy::builder()
 let report = log.compact("data/archive", policy)?;
 ```
 
-Check the report after each run. `rejected_bundles` and `unreadable_bundles` show damaged archives,
-which are never deleted. `cold_continuity_error` is set when an archive is missing from the middle or
-the end. A missing *oldest* archive looks like an expired one and is not reported.
+Check the report each time. `rejected_bundles` and `unreadable_bundles` show damaged archives, which
+are never deleted. `cold_continuity_error` shows a missing archive, unless it was the oldest, which
+looks the same as an expired one.
 
-Searches cover the database only. Add `.with_cold_bundles(...)` to search the archive too.
+Searches leave out archived entries unless you add `.with_cold_bundles(...)`.
 
-### Add the same details to several events
+### Export as JSON
 
-A scope adds them to everything recorded through it:
-
-```rust
-let request = log.scope().with_attr("tenant", "acme").with_actor_user(user);
-request.info("invoice.viewed")?;
-request.record(&AuditEvent::warn("invoice.deleted").with_target("invoice", "42"))?;
-```
-
-Scopes do not apply to traces. For facts about the program itself, set them once and they are added
-to every entry, including those of traces:
+`to_json` turns a record into one line of the Compact Log Event Format, which Seq and other log tools
+read:
 
 ```rust
-let log = Score::open("data/audit.db", "my-app", keys)?.with_default_attr("version", "1.4.2");
+log.verify()?; // A search leaves out damaged entries.
+for record in log.query().since_seq(last_exported + 1).to_vec()? {
+    writeln!(file, "{}", record.to_json())?;
+}
 ```
 
-If a name repeats, the event's own detail wins, then the scope's, then the default.
-
-### Share one log across the program
-
-Pass `&log` to the code that needs it. When that is not practical, keep it in a `OnceLock`:
-
-```rust
-static AUDIT: OnceLock<Score> = OnceLock::new();
-```
-
-`cargo run --example shared` shows this, with an error for anything logged before the log is open.
+An export is neither encrypted nor protected from changes. Each line has the `seq` and `hash` of its
+entry, so it can be checked against the log.
 
 ### Read settings from a file
 
-Turn on the `serde` feature and read `Settings` with any format it supports, such as JSON:
+Turn on the `serde` feature by adding `features = ["serde"]` to the dependency. `Settings` can then be
+read from JSON, TOML and similar formats. Only `path` and `name` are required, and an unknown setting
+is an error:
 
 ```json
 {
@@ -155,121 +171,70 @@ if let Some(archive) = &settings.archive {
 }
 ```
 
-Only `path` and `name` are required. An unknown or misspelled setting is an error.
+Whoever can edit the file can weaken the log, so:
 
-Whoever can edit this file can weaken the log, so:
-
-- `SettingsLimits`, set in code, says how far it may go. By default a file can leave out only
-  `debug` events and must keep archives for at least 365 days.
-- Each `open_with` records the settings in the log as `score.settings`.
+- `SettingsLimits`, set in code, says how far it may go. By default a file can leave out only `debug`
+  events and must keep archives for at least 365 days.
+- Each opening records the settings in the log.
 - Pass the last anchor. Without it, a changed `path` or `name` quietly starts an empty log.
-- Keys and turning encryption off are never settings.
+- Keys never belong in the file, and it cannot turn encryption off.
 
-### Follow one job through several steps
+### Share one log across the program
 
-A trace links the entries of one job and records how it ended:
+Pass `&log` to the code that needs it. When that is not practical, keep it in a `OnceLock`, as
+`cargo run --example shared` shows.
 
-```rust
-let job = log.start_trace("import")?;
-job.info("import.file_read")?;
-job.finish()?;
-```
+## The full logger
 
-`log.query().where_trace(id)` returns its entries and `log.query().trace_summary(id)` its result.
-
-End every trace with `finish` or `fail`. One that is dropped early is recorded as abandoned, but if
-that write fails you are not told.
-
-### Export as JSON
-
-`to_json` turns a record into one line of the Compact Log Event Format (CLEF), which Seq and other
-log tools read:
-
-```rust
-log.verify()?;
-for record in log.query().since_seq(last_exported + 1).to_vec()? {
-    writeln!(file, "{}", record.to_json())?;
-}
-```
-
-```json
-{"@t":"2026-01-31T09:30:00.000Z","@l":"Warning","@m":"login.failed","log":"5d1c…","seq":2,"hash":"9f0a…","signer":"77be…","target_kind":"account","target_id":"sam","attributes":{"attempts":3,"reason":"bad password"}}
-```
-
-- The export is not encrypted, and nothing protects it from changes. Send it only where the log's
-  contents may be read. The `seq` and `hash` of a line find its entry in the log, which is the proof.
-- Run `verify` first. A search leaves out entries that are damaged.
-- Export before you archive, or add `.with_cold_bundles(...)`.
-
-## Go further
-
-`ScoreLogger` is the full logger underneath. Use it to write to several destinations, let
-several people sign their own entries, write from a background thread, or use your own storage or
-clock:
+`ScoreLogger` writes to several destinations, lets several people sign their own entries, and accepts
+your own storage and clock:
 
 ```rust
 let logger = ScoreLogger::builder(LogId::named("my-app"), SigningKey::generate()?)
     .encrypted_with(EncryptionKey::generate()?)
     .write_to(Arc::new(MemoryAuditSink::new()))
+    .write_to(Arc::new(
+        ConsoleAuditSink::stdout().minimum_severity(AuditSeverity::Warning),
+    ))
     .build()?;
 logger.info("worker.started")?;
 ```
 
-It reads the system clock. Set another with `with_clock`, for example in tests. A browser has no
-system clock that Score can read, so `with_clock` is required there.
+- **Destinations.** Implement `AuditSink` to send entries elsewhere, or `HotAuditStore` to use your own
+  database. A store must keep every entry. If it leaves some out, `verify_audit_chain` reports them as
+  missing.
+- **Background writing.** With `write_to_async`, a call returns before the entry is stored. Call
+  `close_and_flush` before the program ends and check its result.
+- **Clock.** `with_clock` replaces the system clock, for example in tests. It is required in a browser.
+- **Without SQLite.** Set `default-features = false` to build without C code. This leaves out `Score`
+  and keeps `ScoreLogger`.
 
-With `write_to_async`, a logging call returns before the entry is stored. Call `close_and_flush`
-before the program ends and check its result. A logger that is only dropped still writes what is
-waiting, but hides any error:
+`cargo run --example pipeline` shows several of these together.
 
-```rust
-logger.close_and_flush()?;
-```
+## Limits
 
-`ConsoleAuditSink::stdout().minimum_severity(AuditSeverity::Warning)` prints only warnings and above
-while the stored log keeps everything. Do not filter a stored log this way: `verify` cannot tell an
-entry that was left out from one that was deleted.
-
-Implement `AuditSink` to send entries elsewhere, or `HotAuditStore` to store them in your own
-database. `cargo run --example pipeline` shows these together.
-
-Without the `sqlite` feature, Score has no C code and no `Score` type, only the full logger:
-
-```toml
-score = { git = "https://github.com/sylcyn/score", rev = "<commit>", default-features = false }
-```
+- Anyone holding the keys can read the log and write a false one. If the application itself is taken
+  over, Score cannot protect new entries.
+- Anyone who can read the file can see each entry's time, severity, number and rough size, and can
+  confirm a guess at the log's name.
+- On Windows, SQLite's temporary files take the permissions of the folder. Use a folder that only the
+  owner can read.
+- An event can hold up to 1 MiB.
 
 ## Proofs
 
-[`src/proofs.rs`](src/proofs.rs) holds proofs that [Kani](https://github.com/model-checking/kani)
-checks for every possible input up to the size each one names:
+[Kani](https://github.com/model-checking/kani) checks the proofs in [`src/proofs.rs`](src/proofs.rs)
+for every possible input up to the size each one names:
 
-- Reading damaged or hostile bytes never crashes, and each value has only one accepted encoding.
+- Damaged or hostile bytes never crash the reader, and each value has only one accepted encoding.
 - Hashes and signatures cover every field of an entry, checkpoint, archive and removed range.
 - A stored entry reads back exactly as it was written.
-- A log that passes has no gap, repeat, reordering or entry from another log. A gap passes only if a
-  signed removed range covers all of it.
+- A log that passes has no gap, repeat, reordering or entry from another log, except where a signed
+  removed range covers the gap.
 
-They take `BLAKE3`, `Ed25519` and `XChaCha20-Poly1305` as secure. They do not cover storage,
-archiving or events' attributes, which the tests check instead. To run them on Linux or macOS with
-Kani 0.69 and 16 GB of memory, which takes a few minutes:
+They take the cryptography as secure. Tests cover storage, archiving and attributes instead. To run
+the proofs on Linux or macOS with Kani 0.69 and 16 GB of memory:
 
 ```sh
 cargo kani --no-default-features -Z stubbing -j 4 --output-format terse
 ```
-
-## Limits
-
-- Anyone holding the keys can read the log and write a false one. If the application itself is
-  taken over, Score cannot protect new entries.
-- Anyone who can read the file can see each entry's time, severity, number and rough size. The log's
-  name is stored as a hash, so a guessed name can be confirmed.
-- On Windows, `SQLite`'s temporary files take the permissions of the folder. Use a folder that only
-  the owner can read.
-- Times come from the system clock. An event can hold up to 1 MiB.
-
-Full reference: `cargo doc --open`.
-
-## License
-
-[Apache-2.0](LICENSE)
