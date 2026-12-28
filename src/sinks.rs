@@ -653,7 +653,12 @@ CREATE TABLE score_pruned_ranges (
     impl SqliteAuditSink {
         /// Opens or creates a persistent SQLite audit database at `path`.
         pub fn open_file(path: impl AsRef<Path>) -> Result<Self, ScoreError> {
-            crate::files::ensure_owner_only_file(path.as_ref()).map_err(|e| {
+            // SQLite keeps a database named `:memory:`, or some `file:` addresses, only in memory. A
+            // full path always means a real file.
+            let path = std::path::absolute(path).map_err(|e| {
+                ScoreError::Storage(format!("the audit file path is unusable: {e}"))
+            })?;
+            crate::files::ensure_owner_only_file(&path).map_err(|e| {
                 ScoreError::Storage(format!("creating owner-only audit file failed: {e}"))
             })?;
             let mut conn = Connection::open(path).map_err(map_err)?;
