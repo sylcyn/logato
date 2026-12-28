@@ -12,7 +12,9 @@ use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::crypto::{SigningKey, hash, random};
-use crate::domain::{AuditEvent, AuditSeverity, SignedAuditEntry, SpanBookend, shorthands};
+use crate::domain::{
+    AttrValue, AuditEvent, AuditSeverity, SignedAuditEntry, SpanBookend, shorthands,
+};
 use crate::error::ScoreError;
 use crate::id::{DeviceId, SpanId, TraceId, UserId};
 use crate::logger::ScoreLogger;
@@ -89,8 +91,10 @@ pub(crate) fn bound_trace_event(event: &AuditEvent) -> Result<AuditEvent, ScoreE
     }
     let mut bounded = event.clone();
     for value in bounded.attributes.values_mut() {
-        if value.len() > MAX_TRACE_ATTR_VALUE_BYTES {
-            *value = truncate_with_marker(value, MAX_TRACE_ATTR_VALUE_BYTES);
+        if let AttrValue::Text(text) = value
+            && text.len() > MAX_TRACE_ATTR_VALUE_BYTES
+        {
+            *text = truncate_with_marker(text, MAX_TRACE_ATTR_VALUE_BYTES);
         }
     }
     Ok(bounded)
@@ -291,7 +295,7 @@ pub struct AuditTraceBuilder<'a> {
     actor_device: Option<DeviceId>,
     target_kind: Option<String>,
     target_id: Option<String>,
-    attributes: BTreeMap<String, String>,
+    attributes: BTreeMap<String, AttrValue>,
 }
 
 impl<'a> AuditTraceBuilder<'a> {
@@ -368,7 +372,7 @@ impl<'a> AuditTraceBuilder<'a> {
     /// Keys longer than [`MAX_TRACE_ATTR_KEY_BYTES`] or more than [`MAX_TRACE_ATTRS_PER_EVENT`]
     /// attributes make [`Self::start`] fail; values longer than [`MAX_TRACE_ATTR_VALUE_BYTES`]
     /// are truncated.
-    pub fn with_attr(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+    pub fn with_attr(mut self, key: impl Into<String>, value: impl Into<AttrValue>) -> Self {
         self.attributes.insert(key.into(), value.into());
         self
     }
@@ -551,7 +555,7 @@ impl<'a> AuditTrace<'a> {
             .with_bookend(bookend);
         if bookend != SpanBookend::Started {
             let duration_ms = now_ms.saturating_sub(self.started_at_ms);
-            ev = ev.with_attr("duration_ms", duration_ms.to_string());
+            ev = ev.with_attr("duration_ms", duration_ms);
         }
         if let Some(u) = self.context.actor_user {
             ev = ev.with_actor_user(u);
@@ -755,6 +759,10 @@ impl fmt::Debug for TraceSummary {
     }
 }
 
+fn text_of(event: &AuditEvent, key: &str) -> Option<String> {
+    event.attributes.get(key)?.as_text().map(str::to_owned)
+}
+
 /// Computes a [`TraceSummary`] from a slice of decrypted [`AuditRecord`]s belonging to one trace.
 ///
 /// Status is taken only from the marked bookend events ([`AuditEvent::bookend`]) of the root
@@ -815,8 +823,8 @@ pub fn summarize_trace(records: &[AuditRecord]) -> Option<TraceSummary> {
         (status, failure_reason, failure_code) = match bookend {
             SpanBookend::Failed => (
                 TraceStatus::Failed,
-                ev.attributes.get("error").cloned(),
-                ev.attributes.get("error_code").cloned(),
+                text_of(ev, "error"),
+                text_of(ev, "error_code"),
             ),
             SpanBookend::Abandoned => (TraceStatus::Abandoned, None, None),
             SpanBookend::Started | SpanBookend::Completed => (TraceStatus::Completed, None, None),

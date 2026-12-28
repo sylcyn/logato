@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use score::{
-    ArchiveSettings, AuditEvent, AuditRecord, AuditSeverity, DeviceId, EncryptionKey, Keys, LogId,
-    RetentionPolicy, Score, ScoreError, ScoreLogger, Settings, SettingsLimits, SigningKey,
-    SqliteAuditSink, TraceStatus, UserId,
+    ArchiveSettings, AttrValue, AuditEvent, AuditRecord, AuditSeverity, DeviceId, EncryptionKey,
+    Keys, LogId, RetentionPolicy, Score, ScoreError, ScoreLogger, Settings, SettingsLimits,
+    SigningKey, SqliteAuditSink, TraceStatus, UserId,
 };
 
 /// A folder that is removed when the test ends.
@@ -396,10 +396,11 @@ fn settings_are_followed_and_recorded_each_time() -> Result<(), ScoreError> {
     assert_eq!(recorded.len(), 2);
     let levels: Vec<_> = recorded
         .iter()
-        .map(|event| event.attributes["minimum_severity"].as_str())
+        .map(|event| event.attributes["minimum_severity"].as_text())
         .collect();
-    assert_eq!(levels, ["Debug", "Info"]);
-    assert_eq!(recorded[1].attributes["archive.max_retention_days"], "365");
+    assert_eq!(levels, [Some("Debug"), Some("Info")]);
+    let days = &recorded[1].attributes["archive.max_retention_days"];
+    assert_eq!(*days, AttrValue::Integer(365));
     if let Some(archive) = &settings.archive {
         log.compact(&archive.folder, archive.policy())?;
     }
@@ -596,7 +597,7 @@ fn a_scope_adds_its_details_and_events_keep_their_own() -> Result<(), ScoreError
         .iter()
         .filter_map(|record| record.event.as_ref())
         .map(|event| {
-            let attr = |key| event.attributes.get(key).map(String::as_str);
+            let attr = |key| event.attributes.get(key).and_then(AttrValue::as_text);
             (
                 event.actor_user,
                 event.actor_device,
@@ -633,6 +634,9 @@ fn a_record_is_one_line_of_json_that_its_own_text_cannot_fake() -> Result<(), Sc
             .with_target(hostile, hostile)
             .with_attr("seq", "9")
             .with_attr("@t", "never")
+            .with_attr("attempts", 3)
+            .with_attr("largest", u64::MAX)
+            .with_attr("remote", true)
             .with_attr(hostile, hostile),
     )?;
     let job = log.start_trace("job")?;
@@ -663,7 +667,10 @@ fn a_record_is_one_line_of_json_that_its_own_text_cannot_fake() -> Result<(), Sc
     assert_eq!(full["actor_device"], device.to_string());
     assert_eq!(full["target_kind"], hostile);
     assert_eq!(full["target_id"], hostile);
-    let attributes = serde_json::json!({"seq": "9", "@t": "never", hostile: hostile});
+    let attributes = serde_json::json!({
+        "seq": "9", "@t": "never", hostile: hostile,
+        "attempts": 3, "largest": u64::MAX, "remote": true,
+    });
     assert_eq!(full["attributes"], attributes);
 
     let step = parse(&lines[3])?;
@@ -679,5 +686,38 @@ fn a_record_is_one_line_of_json_that_its_own_text_cannot_fake() -> Result<(), Sc
     let sealed = parse(&sealed.to_json())?;
     assert_eq!(sealed["@m"], "<encrypted>");
     assert_eq!(sealed.as_object().map(serde_json::Map::len), Some(7));
+    Ok(())
+}
+
+#[test]
+fn default_details_reach_every_entry_and_never_replace_its_own() -> Result<(), ScoreError> {
+    let log = Score::in_memory("app", Keys::generate()?)?
+        .with_default_attr("version", "1.4.2")
+        .with_default_attr("workers", 4);
+    log.info("plain")?;
+    log.scope().with_attr("version", "scope").info("scoped")?;
+    log.scope()
+        .with_attr("version", "scope")
+        .record(&AuditEvent::info("own").with_attr("version", "event"))?;
+    let job = log.start_trace("job")?;
+    job.info("job.step")?;
+    job.finish()?;
+    drop(log.start_trace("dropped")?);
+
+    let records = log.query().to_vec()?;
+    let events: Vec<_> = records.iter().filter_map(|r| r.event.as_ref()).collect();
+    let versions: Vec<_> = events
+        .iter()
+        .map(|event| event.attributes["version"].as_text())
+        .collect();
+    let mut expected = [Some("1.4.2"); 8];
+    (expected[1], expected[2]) = (Some("scope"), Some("event"));
+    assert_eq!(versions, expected);
+    assert!(
+        events
+            .iter()
+            .all(|event| event.attributes["workers"] == 4.into())
+    );
+    assert_eq!(log.verify()?.tip_seq, 8);
     Ok(())
 }

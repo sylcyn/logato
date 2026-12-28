@@ -39,6 +39,8 @@ pub enum Tag {
     Id16 = 0x08,
     /// Length-prefixed (`u32` item count) sequence header.
     Array = 0x0a,
+    /// Signed 128-bit big-endian integer.
+    I128 = 0x0b,
 }
 
 /// Deterministic canonical binary encoder.
@@ -68,6 +70,12 @@ impl WireEncoder {
     /// Encodes a big-endian `u64`.
     pub fn write_u64(&mut self, value: u64) {
         self.buf.push(Tag::U64 as u8);
+        self.buf.extend_from_slice(&value.to_be_bytes());
+    }
+
+    /// Encodes a big-endian `i128`.
+    pub fn write_i128(&mut self, value: i128) {
+        self.buf.push(Tag::I128 as u8);
         self.buf.extend_from_slice(&value.to_be_bytes());
     }
 
@@ -188,6 +196,19 @@ impl<'a> WireDecoder<'a> {
         ]))
     }
 
+    /// Reads a tagged big-endian `i128`.
+    pub fn read_i128(&mut self) -> Result<i128, Malformed> {
+        self.expect_tag(Tag::I128)?;
+        let mut out = [0u8; 16];
+        out.copy_from_slice(self.take(16)?);
+        Ok(i128::from_be_bytes(out))
+    }
+
+    /// Whether the next value has this tag.
+    pub fn next_is(&self, tag: Tag) -> bool {
+        self.input.get(self.pos) == Some(&(tag as u8))
+    }
+
     /// Reads a tagged length-prefixed byte slice without copying.
     pub fn read_bytes(&mut self) -> Result<&'a [u8], Malformed> {
         self.expect_tag(Tag::Bytes)?;
@@ -258,6 +279,7 @@ mod tests {
         enc.write_bool(true);
         enc.write_u8(1);
         enc.write_u64(999);
+        enc.write_i128(-7);
         enc.write_bytes(b"bytes")?;
         enc.write_str("text")?;
         enc.write_id16(&[9; 16]);
@@ -268,6 +290,7 @@ mod tests {
             let mut dec = WireDecoder::new(bytes);
             assert!(dec.read_bool()?);
             assert_eq!((dec.read_u8()?, dec.read_u64()?), (1, 999));
+            assert_eq!(dec.read_i128()?, -7);
             assert_eq!(
                 (dec.read_bytes()?, dec.read_str()?),
                 (&b"bytes"[..], "text")

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use zeroize::Zeroizing;
 
-use crate::codec::{Malformed, WireDecoder, WireEncoder};
+use crate::codec::{Malformed, Tag, WireDecoder, WireEncoder};
 use crate::crypto::{EncryptionKey, SigningKey, VerifyingKey, hash, same};
 use crate::error::ScoreError;
 use crate::id::{DeviceId, KeyId, LogId, SpanId, TraceId, UserId};
@@ -119,6 +119,88 @@ impl SpanBookend {
     }
 }
 
+/// The value of an event's attribute.
+///
+/// [`AuditEvent::with_attr`] takes text, whole numbers and `bool` directly. Record a fraction as
+/// text, or in a smaller unit such as cents or milliseconds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttrValue {
+    /// Text.
+    Text(String),
+    /// A whole number. It holds every value of Rust's integer types up to 64 bits.
+    Integer(i128),
+    /// Yes or no.
+    Bool(bool),
+}
+
+impl AttrValue {
+    /// The text, if this is text.
+    #[must_use]
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) => Some(text),
+            Self::Integer(_) | Self::Bool(_) => None,
+        }
+    }
+
+    fn write(&self, enc: &mut WireEncoder) -> Result<(), ScoreError> {
+        match self {
+            Self::Text(text) => enc.write_str(text)?,
+            Self::Integer(number) => enc.write_i128(*number),
+            Self::Bool(yes) => enc.write_bool(*yes),
+        }
+        Ok(())
+    }
+
+    fn read(dec: &mut WireDecoder<'_>) -> Result<Self, ScoreError> {
+        Ok(if dec.next_is(Tag::I128) {
+            Self::Integer(dec.read_i128()?)
+        } else if dec.next_is(Tag::Bool) {
+            Self::Bool(dec.read_bool()?)
+        } else {
+            Self::Text(dec.read_str()?.to_owned())
+        })
+    }
+}
+
+impl core::fmt::Display for AttrValue {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Text(text) => f.write_str(text),
+            Self::Integer(number) => write!(f, "{number}"),
+            Self::Bool(yes) => write!(f, "{yes}"),
+        }
+    }
+}
+
+macro_rules! attr_from {
+    ($($from:ty: $value:ident => $to:expr;)*) => {$(
+        impl From<$from> for AttrValue {
+            fn from($value: $from) -> Self {
+                $to
+            }
+        }
+    )*};
+}
+
+attr_from! {
+    String: v => Self::Text(v);
+    &String: v => Self::Text(v.clone());
+    &str: v => Self::Text(v.to_owned());
+    std::borrow::Cow<'_, str>: v => Self::Text(v.into_owned());
+    bool: v => Self::Bool(v);
+    u8: v => Self::Integer(v.into());
+    u16: v => Self::Integer(v.into());
+    u32: v => Self::Integer(v.into());
+    u64: v => Self::Integer(v.into());
+    usize: v => Self::Integer(v as i128);
+    i8: v => Self::Integer(v.into());
+    i16: v => Self::Integer(v.into());
+    i32: v => Self::Integer(v.into());
+    i64: v => Self::Integer(v.into());
+    isize: v => Self::Integer(v as i128);
+}
+
 /// Adds one method for each severity that logs an action by its name alone.
 macro_rules! shorthands {
     ($log:ident -> $out:ty) => {
@@ -166,7 +248,7 @@ pub struct AuditEvent {
     /// Optional target resource identifier string.
     pub target_id: Option<String>,
     /// Extensible structured key-value attributes.
-    pub attributes: BTreeMap<String, String>,
+    pub attributes: BTreeMap<String, AttrValue>,
     /// Optional correlated trace identifier grouping related actions end-to-end.
     pub trace_id: Option<TraceId>,
     /// Optional span identifier for this unit of work within a trace.
@@ -253,11 +335,21 @@ impl AuditEvent {
         self
     }
 
-    /// Attaches a custom structured attribute pair.
+    /// Attaches a custom structured attribute pair. The value can be text, a whole number or a
+    /// `bool`.
     #[must_use]
-    pub fn with_attr(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+    pub fn with_attr(mut self, key: impl Into<String>, value: impl Into<AttrValue>) -> Self {
         self.attributes.insert(key.into(), value.into());
         self
+    }
+
+    /// Adds each of `attributes` that this event does not have yet.
+    pub(crate) fn fill_attributes(&mut self, attributes: &BTreeMap<String, AttrValue>) {
+        for (key, value) in attributes {
+            self.attributes
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
+        }
     }
 
     /// Attaches a correlated [`TraceId`] to this event.
@@ -319,7 +411,7 @@ impl AuditEvent {
         enc.write_array_header(count);
         for (k, v) in &self.attributes {
             enc.write_str(k)?;
-            enc.write_str(v)?;
+            v.write(&mut enc)?;
         }
         write_opt_id16(&mut enc, self.trace_id.map(|t| *t.as_bytes()));
         write_opt_id16(&mut enc, self.span_id.map(|s| *s.as_bytes()));
@@ -352,7 +444,7 @@ impl AuditEvent {
             {
                 return Err(ScoreError::InvalidEncoding);
             }
-            attributes.insert(k, dec.read_str()?.to_owned());
+            attributes.insert(k, AttrValue::read(&mut dec)?);
         }
         dec.exit_array();
         let trace_id = read_opt_id16(&mut dec)?.map(TraceId::from_bytes);
@@ -1427,6 +1519,34 @@ mod tests {
             changed[second.ok_or(ScoreError::InvalidEncoding)?] = key;
             assert!(AuditEvent::from_canonical_bytes(&changed).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn typed_attributes_read_back_exactly_and_text_is_stored_as_before() -> Result<(), ScoreError> {
+        let mut event = AuditEvent::info("a")
+            .with_attr("yes", true)
+            .with_attr("no", false);
+        for (i, number) in [i128::MIN, -1, 0, 1, u64::MAX.into(), i128::MAX]
+            .into_iter()
+            .enumerate()
+        {
+            event = event.with_attr(format!("n{i}"), AttrValue::Integer(number));
+        }
+        let event = event.with_attr("text", "1").with_attr("max", u64::MAX);
+        let bytes = event.to_canonical_bytes()?;
+        assert_eq!(AuditEvent::from_canonical_bytes(&bytes)?, event);
+        assert_eq!(event.attributes["max"], AttrValue::Integer(u64::MAX.into()));
+        for end in 0..bytes.len() {
+            assert!(AuditEvent::from_canonical_bytes(&bytes[..end]).is_err());
+        }
+
+        // Written by the first version, which only had text.
+        let first = b"\x02\x01\x02\x02\x07\0\0\0\x01a\x01\0\x01\0\x01\0\x01\0\x0a\0\0\0\x01\
+            \x07\0\0\0\x01k\x07\0\0\0\x01v\x01\0\x01\0\x01\0\x02\0";
+        let event = AuditEvent::info("a").with_attr("k", "v");
+        assert_eq!(event.to_canonical_bytes()?, first);
+        assert_eq!(AuditEvent::from_canonical_bytes(first)?, event);
         Ok(())
     }
 

@@ -54,8 +54,8 @@ pub use settings::{ArchiveSettings, Settings, SettingsLimits};
 pub use async_sink::{AsyncAuditSink, BackpressurePolicy};
 pub use crypto::{EncryptionKey, SigningKey, VerifyingKey};
 pub use domain::{
-    AuditBundle, AuditChainTip, AuditCheckpoint, AuditEvent, AuditPayloadMode, AuditSeverity,
-    ChainAnchor, MAX_EVENT_BYTES, PrunedRangeSummary, SignedAuditEntry, SpanBookend,
+    AttrValue, AuditBundle, AuditChainTip, AuditCheckpoint, AuditEvent, AuditPayloadMode,
+    AuditSeverity, ChainAnchor, MAX_EVENT_BYTES, PrunedRangeSummary, SignedAuditEntry, SpanBookend,
     verify_audit_chain, verify_bundle_continuity, verify_no_rollback,
 };
 pub use error::ScoreError;

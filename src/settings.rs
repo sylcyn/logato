@@ -131,13 +131,7 @@ impl Settings {
         };
         event
             .with_attr("archive.folder", archive.folder.to_string_lossy())
-            .with_attr(
-                "archive.min_hot_age_days",
-                archive.min_hot_age_days.to_string(),
-            )
-            .with_attr(
-                "archive.max_retention_days",
-                archive.max_retention_days.to_string(),
-            )
+            .with_attr("archive.min_hot_age_days", archive.min_hot_age_days)
+            .with_attr("archive.max_retention_days", archive.max_retention_days)
     }
 }

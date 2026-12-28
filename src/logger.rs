@@ -1,13 +1,14 @@
 //! Fluent [`ScoreLogger`] pipeline fanning signed, hash-chained audit entries out
 //! to any number of pluggable [`AuditSink`]s.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::async_sink::{AsyncAuditSink, BackpressurePolicy};
 use crate::crypto::{EncryptionKey, SigningKey, VerifyingKey, same};
 use crate::domain::{
-    AuditEvent, AuditSeverity, ChainAnchor, SignedAuditEntry, seq_after, shorthands,
+    AttrValue, AuditEvent, AuditSeverity, ChainAnchor, SignedAuditEntry, seq_after, shorthands,
 };
 use crate::error::ScoreError;
 use crate::id::{KeyId, LogId, TraceId};
@@ -138,6 +139,7 @@ pub struct ScoreLoggerBuilder {
     initial_tip: (u64, [u8; 32], u64),
     trusted_signers: Vec<VerifyingKey>,
     clock: Option<Clock>,
+    default_attributes: BTreeMap<String, AttrValue>,
 }
 
 impl ScoreLoggerBuilder {
@@ -278,6 +280,21 @@ impl ScoreLoggerBuilder {
         self
     }
 
+    /// Adds an attribute to every entry that does not have one named `key`, including those of
+    /// traces. Use it for facts about the program, such as its version.
+    ///
+    /// Each entry stores a copy, so keep these few and short. They count towards the size limits
+    /// of a trace's events.
+    #[must_use]
+    pub fn with_default_attr(
+        mut self,
+        key: impl Into<String>,
+        value: impl Into<AttrValue>,
+    ) -> Self {
+        self.default_attributes.insert(key.into(), value.into());
+        self
+    }
+
     /// Reads the time from `clock`, in milliseconds since 1970, instead of the system clock.
     ///
     /// Use it for tests, or for an application with its own clock. It is required in a browser,
@@ -318,6 +335,7 @@ impl ScoreLoggerBuilder {
             trusted_signers: self.trusted_signers,
             compaction: Mutex::new(()),
             clock: self.clock,
+            default_attributes: self.default_attributes,
         })
     }
 }
@@ -339,6 +357,7 @@ pub struct ScoreLogger {
     compaction: Mutex<()>,
     /// The system clock is used when there is none.
     clock: Option<Clock>,
+    pub(crate) default_attributes: BTreeMap<String, AttrValue>,
 }
 
 impl ScoreLogger {
@@ -368,6 +387,7 @@ impl ScoreLogger {
             initial_tip: (0, [0u8; 32], 0),
             trusted_signers: Vec::new(),
             clock: None,
+            default_attributes: BTreeMap::new(),
         }
     }
 
@@ -526,6 +546,15 @@ impl ScoreLogger {
         actor_signer: &SigningKey,
         now_ms: u64,
     ) -> Result<SignedAuditEntry, ScoreError> {
+        let filled;
+        let event = if self.default_attributes.is_empty() {
+            event
+        } else {
+            let mut event = event.clone();
+            event.fill_attributes(&self.default_attributes);
+            filled = event;
+            &filled
+        };
         let bounded;
         let event = if event.trace_id.is_some() {
             bounded = bound_trace_event(event)?;

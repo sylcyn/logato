@@ -2,7 +2,7 @@
 
 use core::fmt::{self, Write};
 
-use crate::domain::AuditSeverity;
+use crate::domain::{AttrValue, AuditSeverity};
 use crate::query::AuditRecord;
 
 const MS_PER_DAY: u64 = 86_400_000;
@@ -135,7 +135,11 @@ impl AuditRecord {
         out.push_str(r#","attributes":{"#);
         for (i, (key, value)) in event.attributes.iter().enumerate() {
             let comma = if i == 0 { "" } else { "," };
-            write!(out, "{comma}{}:{}", Quoted(key), Quoted(value))?;
+            write!(out, "{comma}{}:", Quoted(key))?;
+            match value {
+                AttrValue::Text(text) => write!(out, "{}", Quoted(text))?,
+                AttrValue::Integer(_) | AttrValue::Bool(_) => write!(out, "{value}")?,
+            }
         }
         out.write_str("}}")
     }

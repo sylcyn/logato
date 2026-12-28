@@ -862,9 +862,8 @@ fn encrypted_traces_nested_spans_bookends_and_operator_queries() -> Result<(), S
         timeline[6]
             .event
             .as_ref()
-            .and_then(|e| e.attributes.get("duration_ms"))
-            .map(String::as_str),
-        Some("500")
+            .and_then(|e| e.attributes.get("duration_ms")),
+        Some(&500.into())
     );
 
     // 7. Verify `.where_span`, `.where_parent_span`, and `TraceSummary` (completed + failed).
@@ -1742,7 +1741,7 @@ fn trace_inputs_are_bounded_failure_text_is_redacted_and_actor_crosses_attach()
         .start()?;
     let trace_id = root.trace_id();
     let started = hot.list_entries(LOG)?[0].open_event(None)?;
-    let blob = &started.attributes["blob"];
+    let blob = started.attributes["blob"].as_text().unwrap_or_default();
     assert!(blob.len() <= MAX_TRACE_ATTR_VALUE_BYTES);
     assert!(blob.ends_with("...[truncated]"));
     at(11);
@@ -1971,5 +1970,35 @@ fn a_dropped_trace_ends_at_the_time_of_the_drop() -> Result<(), ScoreError> {
     let summary = summary_of(&hot, id)?;
     assert_eq!(summary.status, score::TraceStatus::Abandoned);
     assert_eq!(summary.duration_ms, Some(8_000));
+    Ok(())
+}
+
+#[test]
+fn a_quiet_console_leaves_the_stored_log_whole() -> Result<(), ScoreError> {
+    let hot = Arc::new(MemoryAuditSink::new());
+    let shown = Arc::new(Mutex::new(Vec::new()));
+    let lines = Arc::clone(&shown);
+    let console = ConsoleAuditSink::with_writer(move |line| {
+        if let Ok(mut lines) = lines.lock() {
+            lines.push(line.to_owned());
+        }
+    });
+    let logger = builder(LOG, SigningKey::generate()?)
+        .allow_plaintext_opt_in()
+        .write_to(hot.clone())
+        .write_to(Arc::new(console.minimum_severity(AuditSeverity::Warning)))
+        .build()?;
+    logger.info("quiet")?;
+    logger.warn("shown.warning")?;
+    logger.critical("shown.critical")?;
+
+    let shown = shown.lock().map_err(|_| ScoreError::InvalidEncoding)?;
+    assert_eq!(shown.len(), 2);
+    assert!(shown[0].contains("shown.warning") && shown[1].contains("shown.critical"));
+    let key = logger.verifying_key();
+    let tip = verify_audit_chain(&hot.list_entries(LOG)?, None, &[], |id| {
+        (id == key.key_id()).then_some(key)
+    })?;
+    assert_eq!(tip.tip_seq, 3);
     Ok(())
 }

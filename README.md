@@ -34,7 +34,8 @@ log.info("backup.completed")?;
 log.record(
     &AuditEvent::warn("login.failed")
         .with_target("account", "sam")
-        .with_attr("reason", "bad password"),
+        .with_attr("reason", "bad password")
+        .with_attr("attempts", 3),
 )?;
 
 for record in log.query().where_action_prefix("login.").to_vec()? {
@@ -48,7 +49,8 @@ When `record` returns, the entry is on disk. Share one `Score` between threads, 
 each log only once at a time.
 
 The severities are `debug`, `info`, `notice`, `warn` and `critical`. Log only an action's name with
-`log.warn(...)`, or add details with `AuditEvent::warn(...)` and `record`.
+`log.warn(...)`, or add details with `AuditEvent::warn(...)` and `record`. A detail's value can be
+text, a whole number or a `bool`.
 
 Run the full example with `cargo run --example quickstart`.
 
@@ -108,7 +110,14 @@ request.info("invoice.viewed")?;
 request.record(&AuditEvent::warn("invoice.deleted").with_target("invoice", "42"))?;
 ```
 
-An event's own details win over the scope's. Scopes do not apply to traces.
+Scopes do not apply to traces. For facts about the program itself, set them once and they are added
+to every entry, including those of traces:
+
+```rust
+let log = Score::open("data/audit.db", "my-app", keys)?.with_default_attr("version", "1.4.2");
+```
+
+If a name repeats, the event's own detail wins, then the scope's, then the default.
 
 ### Share one log across the program
 
@@ -184,7 +193,7 @@ for record in log.query().since_seq(last_exported + 1).to_vec()? {
 ```
 
 ```json
-{"@t":"2026-01-31T09:30:00.000Z","@l":"Warning","@m":"login.failed","log":"5d1c…","seq":2,"hash":"9f0a…","signer":"77be…","target_kind":"account","target_id":"sam","attributes":{"reason":"bad password"}}
+{"@t":"2026-01-31T09:30:00.000Z","@l":"Warning","@m":"login.failed","log":"5d1c…","seq":2,"hash":"9f0a…","signer":"77be…","target_kind":"account","target_id":"sam","attributes":{"attempts":3,"reason":"bad password"}}
 ```
 
 - The export is not encrypted, and nothing protects it from changes. Send it only where the log's
@@ -216,6 +225,10 @@ waiting, but hides any error:
 ```rust
 logger.close_and_flush()?;
 ```
+
+`ConsoleAuditSink::stdout().minimum_severity(AuditSeverity::Warning)` prints only warnings and above
+while the stored log keeps everything. Do not filter a stored log this way: `verify` cannot tell an
+entry that was left out from one that was deleted.
 
 Implement `AuditSink` to send entries elsewhere, or `HotAuditStore` to store them in your own
 database. `cargo run --example pipeline` shows these together.

@@ -15,7 +15,8 @@ fn main() -> Result<(), ScoreError> {
     log.record(
         &AuditEvent::warn("login.failed")
             .with_target("account", "sam")
-            .with_attr("reason", "bad password"),
+            .with_attr("reason", "bad password")
+            .with_attr("attempts", 3),
     )?;
     // Keep this somewhere other than the database.
     let anchor = log.anchor()?;
@@ -23,12 +24,7 @@ fn main() -> Result<(), ScoreError> {
 
     let log = Score::open_at(&path, "my-app", Keys::from_bytes(&saved), anchor)?;
     for record in log.query().where_action_prefix("login.").to_vec()? {
-        if let Some(event) = record.event {
-            println!(
-                "{} {} {:?}",
-                record.entry.seq, event.action, event.attributes
-            );
-        }
+        println!("{}", record.to_json());
     }
     println!("{} entries checked", log.verify()?.verified_entries);
 

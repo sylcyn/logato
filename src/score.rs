@@ -9,8 +9,8 @@ use zeroize::Zeroizing;
 
 use crate::crypto::{EncryptionKey, SigningKey, VerifyingKey};
 use crate::domain::{
-    AuditChainTip, AuditEvent, AuditSeverity, ChainAnchor, shorthands, verify_audit_chain,
-    verify_no_rollback,
+    AttrValue, AuditChainTip, AuditEvent, AuditSeverity, ChainAnchor, shorthands,
+    verify_audit_chain, verify_no_rollback,
 };
 use crate::error::ScoreError;
 use crate::id::{DeviceId, LogId, UserId};
@@ -157,6 +157,22 @@ impl Score {
         })
     }
 
+    /// Adds an attribute to every entry written from now on that does not have one named `key`,
+    /// including those of traces. Use it for facts about the program, such as its version.
+    ///
+    /// Each entry stores a copy, so keep these few and short.
+    #[must_use]
+    pub fn with_default_attr(
+        mut self,
+        key: impl Into<String>,
+        value: impl Into<AttrValue>,
+    ) -> Self {
+        self.logger
+            .default_attributes
+            .insert(key.into(), value.into());
+        self
+    }
+
     /// Records `event` now. When this returns, the entry is in the database.
     pub fn record(&self, event: &AuditEvent) -> Result<(), ScoreError> {
         self.logger.log(event).map(drop)
@@ -254,12 +270,12 @@ pub struct Scope<'a> {
     log: &'a Score,
     actor_user: Option<UserId>,
     actor_device: Option<DeviceId>,
-    attributes: BTreeMap<String, String>,
+    attributes: BTreeMap<String, AttrValue>,
 }
 
 impl Scope<'_> {
     /// Adds an attribute to each event that does not have one named `key`.
-    pub fn with_attr(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+    pub fn with_attr(mut self, key: impl Into<String>, value: impl Into<AttrValue>) -> Self {
         self.attributes.insert(key.into(), value.into());
         self
     }
@@ -281,12 +297,7 @@ impl Scope<'_> {
         let mut event = event.clone();
         event.actor_user = event.actor_user.or(self.actor_user);
         event.actor_device = event.actor_device.or(self.actor_device);
-        for (key, value) in &self.attributes {
-            event
-                .attributes
-                .entry(key.clone())
-                .or_insert_with(|| value.clone());
-        }
+        event.fill_attributes(&self.attributes);
         self.log.record(&event)
     }
 

@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use std::sync::RwLock;
 
 use crate::domain::{
-    AuditBundle, AuditCheckpoint, AuditPayloadMode, PrunedRangeSummary, SignedAuditEntry,
+    AuditBundle, AuditCheckpoint, AuditPayloadMode, AuditSeverity, PrunedRangeSummary,
+    SignedAuditEntry,
 };
 use crate::error::ScoreError;
 use crate::id::LogId;
@@ -445,6 +446,7 @@ impl ColdBundleStore for FileColdBundleStore {
 /// prints decoded action names when operating in explicit plaintext opt-in mode.
 pub struct ConsoleAuditSink {
     sink_fn: Box<dyn Fn(&str) + Send + Sync>,
+    min_severity: AuditSeverity,
 }
 
 impl ConsoleAuditSink {
@@ -452,6 +454,7 @@ impl ConsoleAuditSink {
     pub fn stdout() -> Self {
         Self {
             sink_fn: Box::new(|line| println!("{line}")),
+            min_severity: AuditSeverity::Debug,
         }
     }
 
@@ -462,12 +465,27 @@ impl ConsoleAuditSink {
     {
         Self {
             sink_fn: Box::new(writer),
+            min_severity: AuditSeverity::Debug,
         }
+    }
+
+    /// Shows only entries of at least this severity. Everything the logger records is shown by
+    /// default.
+    ///
+    /// Only a display can leave entries out. A store that does fails verification, because a
+    /// missing entry looks like a deleted one.
+    #[must_use]
+    pub const fn minimum_severity(mut self, level: AuditSeverity) -> Self {
+        self.min_severity = level;
+        self
     }
 }
 
 impl AuditSink for ConsoleAuditSink {
     fn write_entry(&self, entry: &SignedAuditEntry) -> Result<(), ScoreError> {
+        if entry.severity < self.min_severity {
+            return Ok(());
+        }
         let detail = match entry.payload_mode {
             AuditPayloadMode::Encrypted => {
                 format!("<encrypted {} bytes>", entry.payload_bytes.len())

@@ -91,6 +91,7 @@ fn reading_arbitrary_bytes_never_crashes() {
             3 => drop(dec.read_bytes()),
             4 => drop(dec.read_id16()),
             5 => drop(dec.enter_array()),
+            6 => drop(dec.read_i128()),
             _ => dec.exit_array(),
         }
         assert!(dec.remaining() <= before);
@@ -119,6 +120,7 @@ one_spelling! {
     a_bool_has_one_spelling: 4, WireDecoder::read_bool, WireEncoder::write_bool;
     a_u8_has_one_spelling: 4, WireDecoder::read_u8, WireEncoder::write_u8;
     a_u64_has_one_spelling: 12, WireDecoder::read_u64, WireEncoder::write_u64;
+    an_i128_has_one_spelling: 20, WireDecoder::read_i128, WireEncoder::write_i128;
     an_id_has_one_spelling: 20, WireDecoder::read_id16, |e: &mut WireEncoder, v| e.write_id16(&v);
     a_count_has_one_spelling: 12, WireDecoder::enter_array, WireEncoder::write_array_header;
 }
