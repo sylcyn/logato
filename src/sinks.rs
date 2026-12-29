@@ -90,10 +90,10 @@ pub trait ColdBundleStore: Send + Sync {
     /// Call [`AuditBundle::verify_with`] on each one, or use
     /// [`crate::retention::load_verified_bundles`], before trusting any field.
     fn list_bundles(&self, log_id: LogId) -> Result<Vec<AuditBundle>, ScoreError>;
-    /// Like [`Self::list_bundles`], but skips archive items that cannot be decoded instead of
-    /// failing, returning the (still unverified) decodable bundles together with the number of
-    /// items skipped. An undecodable item cannot be attributed to a log, so it is counted for
-    /// every `(log_id)`.
+    /// Like [`Self::list_bundles`], but skips archive items that cannot be read as a bundle instead
+    /// of failing, returning the (still unverified) readable bundles together with the number of
+    /// items skipped. A skipped item cannot be attributed to a log, so it is counted for every
+    /// `(log_id)`.
     fn list_readable_bundles(
         &self,
         log_id: LogId,
@@ -340,6 +340,10 @@ impl ColdBundleStore for MemoryColdBundleStore {
     }
 }
 
+/// The largest archive file that is written or read.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_BUNDLE_FILE: u64 = 256 * 1024 * 1024;
+
 /// Disk-backed [`ColdBundleStore`] writing immutable canonical `.scbd` archive files atomically
 /// with owner-only OS permissions into a dedicated local directory.
 #[cfg(not(target_arch = "wasm32"))]
@@ -349,10 +353,11 @@ pub struct FileColdBundleStore {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl FileColdBundleStore {
-    /// Opens or creates a cold-bundle archive directory at `dir`.
+    /// Opens a cold-bundle archive directory at `dir`. If it is missing, creates one that only the
+    /// current user can read.
     pub fn open_dir(dir: impl AsRef<std::path::Path>) -> Result<Self, ScoreError> {
         let path = dir.as_ref().to_path_buf();
-        std::fs::create_dir_all(&path)
+        crate::files::create_private_dirs(&path)
             .map_err(|e| ScoreError::Storage(format!("create cold bundle dir failed: {e}")))?;
         Ok(Self { dir: path })
     }
@@ -377,7 +382,7 @@ impl FileColdBundleStore {
     fn scan_bundles(
         &self,
         log_id: LogId,
-        skip_undecodable: bool,
+        skip_unreadable: bool,
     ) -> Result<(Vec<AuditBundle>, usize), ScoreError> {
         let entries = std::fs::read_dir(&self.dir)
             .map_err(|e| ScoreError::Storage(format!("read cold bundle dir failed: {e}")))?;
@@ -386,15 +391,12 @@ impl FileColdBundleStore {
         for entry in entries {
             let entry = entry
                 .map_err(|e| ScoreError::Storage(format!("iterate cold bundle dir failed: {e}")))?;
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("scbd") {
+            if entry.path().extension().and_then(|s| s.to_str()) != Some("scbd") {
                 continue;
             }
-            let bytes = std::fs::read(&path)
-                .map_err(|e| ScoreError::Storage(format!("read cold bundle file failed: {e}")))?;
-            let bundle = match AuditBundle::from_canonical_bytes(&bytes) {
+            let bundle = match self.read_bundle(&entry) {
                 Ok(bundle) => bundle,
-                Err(_) if skip_undecodable => {
+                Err(_) if skip_unreadable => {
                     skipped += 1;
                     continue;
                 }
@@ -407,12 +409,43 @@ impl FileColdBundleStore {
         out.sort_by_key(|b| b.from_seq);
         Ok((out, skipped))
     }
+
+    fn read_bundle(&self, entry: &std::fs::DirEntry) -> Result<AuditBundle, ScoreError> {
+        use std::io::Read as _;
+        let failed =
+            |e: std::io::Error| ScoreError::Storage(format!("read cold bundle file failed: {e}"));
+        let refused = |why: &str| ScoreError::Storage(format!("cold bundle file {why}"));
+        // A link is refused too: deleting it would leave the bundle itself behind.
+        if !entry.file_type().map_err(failed)?.is_file() {
+            return Err(refused("is not a regular file"));
+        }
+        let path = entry.path();
+        let file = std::fs::File::open(&path).map_err(failed)?;
+        if file.metadata().map_err(failed)?.len() > MAX_BUNDLE_FILE {
+            return Err(refused("is too large"));
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_BUNDLE_FILE)
+            .read_to_end(&mut bytes)
+            .map_err(failed)?;
+        let bundle = AuditBundle::from_canonical_bytes(&bytes)?;
+        // `delete_bundle` finds a file by its name.
+        if path != self.bundle_path(&bundle.bundle_hash) {
+            return Err(refused("does not have the name of its bundle"));
+        }
+        Ok(bundle)
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl ColdBundleStore for FileColdBundleStore {
     fn put_bundle(&self, bundle: &AuditBundle) -> Result<(), ScoreError> {
         let bytes = bundle.to_canonical_bytes()?;
+        if bytes.len() as u64 > MAX_BUNDLE_FILE {
+            return Err(ScoreError::Storage(
+                "the cold bundle is too large to read back".to_owned(),
+            ));
+        }
         let final_path = self.bundle_path(&bundle.bundle_hash);
         crate::files::write_owner_only_file(&final_path, &bytes)
             .map_err(|e| ScoreError::Storage(format!("write cold bundle file failed: {e}")))?;
@@ -631,6 +664,12 @@ CREATE TABLE score_pruned_ranges (
             .map_err(|_| ScoreError::Storage(format!("expected {N} bytes, got {}", bytes.len())))
     }
 
+    /// SQLite orders numbers as signed, so a larger one would sort before every other.
+    fn int(value: u64) -> Result<i64, ScoreError> {
+        i64::try_from(value)
+            .map_err(|_| ScoreError::Storage(format!("{value} is too large for the database")))
+    }
+
     fn upsert_checkpoint(conn: &Connection, cp: &AuditCheckpoint) -> Result<(), ScoreError> {
         let bh_ref = cp.bundle_hash.as_ref().map(<[u8; 32]>::as_slice);
         let changed = conn
@@ -648,9 +687,9 @@ CREATE TABLE score_pruned_ranges (
              WHERE excluded.end_seq >= score_audit_checkpoints.end_seq",
                 params![
                     cp.log_id.as_bytes().as_slice(),
-                    cp.end_seq.cast_signed(),
+                    int(cp.end_seq)?,
                     cp.end_hash.as_slice(),
-                    cp.created_at_ms.cast_signed(),
+                    int(cp.created_at_ms)?,
                     bh_ref,
                     cp.signer_key_id.as_bytes().as_slice(),
                     cp.signature.as_slice(),
@@ -753,8 +792,8 @@ CREATE TABLE score_pruned_ranges (
                  )",
                 params![
                     entry.log_id.as_bytes().as_slice(),
-                    entry.seq.cast_signed(),
-                    entry.timestamp_ms.cast_signed(),
+                    int(entry.seq)?,
+                    int(entry.timestamp_ms)?,
                     blob.as_slice(),
                 ],
             );
@@ -818,7 +857,11 @@ CREATE TABLE score_pruned_ranges (
             conn.execute(
                 "DELETE FROM score_audit_entries
                  WHERE log_id = ?1 AND seq <= ?2",
-                params![log_id.as_bytes().as_slice(), up_to_seq.cast_signed(),],
+                // No stored number is larger.
+                params![
+                    log_id.as_bytes().as_slice(),
+                    int(up_to_seq).unwrap_or(i64::MAX)
+                ],
             )
             .map_err(map_err)
         }
@@ -873,13 +916,13 @@ CREATE TABLE score_pruned_ranges (
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     s.log_id.as_bytes().as_slice(),
-                    s.from_seq.cast_signed(),
-                    s.to_seq.cast_signed(),
+                    int(s.from_seq)?,
+                    int(s.to_seq)?,
                     s.prev_hash.as_slice(),
                     s.end_hash.as_slice(),
-                    s.entry_count.cast_signed(),
+                    int(s.entry_count)?,
                     s.bundle_hash.as_slice(),
-                    s.pruned_at_ms.cast_signed(),
+                    int(s.pruned_at_ms)?,
                     s.signer_key_id.as_bytes().as_slice(),
                     s.signature.as_slice(),
                 ],
@@ -933,7 +976,7 @@ CREATE TABLE score_pruned_ranges (
                 .execute(
                     "DELETE FROM score_audit_entries
                      WHERE log_id = ?1 AND seq <= ?2",
-                    params![cp.log_id.as_bytes().as_slice(), cp.end_seq.cast_signed(),],
+                    params![cp.log_id.as_bytes().as_slice(), int(cp.end_seq)?],
                 )
                 .map_err(map_err)?;
             tx.commit().map_err(map_err)?;
@@ -948,6 +991,9 @@ CREATE TABLE score_pruned_ranges (
             descending: bool,
             limit: usize,
         ) -> Result<Vec<SignedAuditEntry>, ScoreError> {
+            let Ok(from_seq) = int(from_seq) else {
+                return Ok(Vec::new());
+            };
             let conn = self.lock()?;
             let mut stmt = conn
                 .prepare(if descending {
@@ -963,8 +1009,8 @@ CREATE TABLE score_pruned_ranges (
             let mut rows = stmt
                 .query(params![
                     log_id.as_bytes().as_slice(),
-                    i64::try_from(from_seq).unwrap_or(i64::MAX),
-                    i64::try_from(to_seq).unwrap_or(i64::MAX),
+                    from_seq,
+                    int(to_seq).unwrap_or(i64::MAX),
                     i64::try_from(limit).unwrap_or(i64::MAX),
                 ])
                 .map_err(map_err)?;

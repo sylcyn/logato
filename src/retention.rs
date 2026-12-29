@@ -14,6 +14,25 @@ use crate::sinks::{ColdBundleStore, HotAuditStore};
 
 const MS_PER_DAY: u64 = 86_400_000;
 
+/// A window with more than this is split over several bundles, so each one stays small enough for
+/// [`crate::FileColdBundleStore`] to read back.
+const MAX_BUNDLE_PAYLOAD: usize = 64 * 1024 * 1024;
+
+/// How many of the first `aged` entries belong in the next bundle: those in the same time window,
+/// up to about `max_bytes`. Always at least one.
+fn bundle_len(aged: &[SignedAuditEntry], window_ms: u64, max_bytes: usize) -> usize {
+    let window = aged.first().map(|e| e.timestamp_ms / window_ms);
+    let mut bytes = 0usize;
+    aged.iter()
+        .take_while(|e| {
+            let first = bytes == 0;
+            // The rest of a stored entry takes less than 512 bytes.
+            bytes = bytes.saturating_add(e.payload_bytes.len() + 512);
+            first || (Some(e.timestamp_ms / window_ms) == window && bytes <= max_bytes)
+        })
+        .count()
+}
+
 /// Fluent builder for [`RetentionPolicy`].
 #[derive(Debug, Clone, Copy)]
 pub struct RetentionPolicyBuilder {
@@ -117,7 +136,7 @@ pub struct RetentionReport {
     /// `bundle_hash` (as claimed by the stored copy) of every cold bundle that failed
     /// verification. Such bundles are left untouched: never expired, thinned, or attested.
     pub rejected_bundles: Vec<[u8; 32]>,
-    /// Cold archive items that could not even be decoded (left untouched).
+    /// Cold archive items that could not even be read as a bundle (left untouched).
     pub unreadable_bundles: usize,
     /// Hot entries at or below the existing checkpoint that an interrupted earlier run left
     /// behind and this run removed.
@@ -136,7 +155,7 @@ pub struct VerifiedBundles {
     pub bundles: Vec<AuditBundle>,
     /// `bundle_hash` (as claimed by the stored copy) of each bundle that failed verification.
     pub rejected: Vec<[u8; 32]>,
-    /// Number of archive items that could not be decoded at all.
+    /// Number of archive items that could not be read as a bundle at all.
     pub unreadable: usize,
 }
 
@@ -272,11 +291,7 @@ pub fn execute_retention_with_keys<H: HotAuditStore, C: ColdBundleStore>(
         let mut sealed: Vec<AuditBundle> = Vec::new();
 
         while cursor < aged.len() {
-            let bucket = aged[cursor].timestamp_ms / window_ms;
-            let mut end = cursor + 1;
-            while end < aged.len() && aged[end].timestamp_ms / window_ms == bucket {
-                end += 1;
-            }
+            let end = cursor + bundle_len(&aged[cursor..], window_ms, MAX_BUNDLE_PAYLOAD);
             let slice: Vec<SignedAuditEntry> = aged[cursor..end].to_vec();
             let bundle = AuditBundle::seal_window(slice, signer)?;
             // Sealing is deterministic, so a bundle already archived by an interrupted run is
@@ -376,12 +391,53 @@ pub fn execute_retention_with_keys<H: HotAuditStore, C: ColdBundleStore>(
     }
 
     // 4. Continuity: a missing or rejected bundle is reported rather than aborting the run.
-    let pruned_ranges = hot.list_pruned_summaries(log_id)?;
-    if let Err(err) =
+    //    A bundle past the checkpoint is fine if the database still has all of its entries: an
+    //    interrupted run left it, and a later run will use it. Any other one holds history that
+    //    the database has lost.
+    let end_seq = checkpoint.as_ref().map_or(0, |cp| cp.end_seq);
+    let in_database: BTreeSet<[u8; 32]> = hot_entries.iter().map(|e| e.entry_hash).collect();
+    remaining.retain(|b| {
+        b.from_seq <= end_seq
+            || !b
+                .entries
+                .iter()
+                .all(|e| in_database.contains(&e.entry_hash))
+    });
+    report.cold_continuity_error = if checkpoint.is_none() && !remaining.is_empty() {
+        Some("the archive holds entries that the database does not".to_owned())
+    } else {
+        let pruned_ranges = hot.list_pruned_summaries(log_id)?;
         verify_bundle_continuity(&remaining, &pruned_ranges, checkpoint.as_ref(), resolve)
-    {
-        report.cold_continuity_error = Some(err.to_string());
-    }
+            .err()
+            .map(|err| err.to_string())
+    };
 
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::AuditEvent;
+
+    #[test]
+    fn a_large_window_is_split() -> Result<(), ScoreError> {
+        let signer = SigningKey::from_seed([1; 32]);
+        let log = LogId::from_bytes([1; 32]);
+        let entries = [10, 11, 12, 25]
+            .map(|time| {
+                let event = AuditEvent::info("a");
+                SignedAuditEntry::create(1, log, time, [0; 32], &event, None, &signer)
+            })
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let one = entries[0].payload_bytes.len() + 512;
+        assert!(entries[0].to_canonical_bytes()?.len() < one);
+        assert_eq!(bundle_len(&entries, 10, usize::MAX), 3);
+        assert_eq!(bundle_len(&entries, 10, 2 * one), 2);
+        assert_eq!(bundle_len(&entries, 10, 0), 1);
+        assert_eq!(bundle_len(&entries[3..], 10, one), 1);
+        assert_eq!(bundle_len(&[], 10, one), 0);
+        Ok(())
+    }
 }

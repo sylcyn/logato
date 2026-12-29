@@ -37,7 +37,8 @@ pub fn create_owner_only_file(path: &Path) -> io::Result<std::fs::File> {
 /// Creates missing parent directories.
 ///
 /// On Windows, companion files that `SQLite` creates later (`-wal`, `-shm`, `-journal`) take the
-/// folder's permissions, so keep databases in a folder that only their owner can read.
+/// folder's permissions. A folder created here is private. One that already exists must be one that
+/// only its owner can read.
 #[cfg(any(feature = "sqlite", test))]
 pub fn ensure_owner_only_file(path: &Path) -> io::Result<()> {
     if path.exists() {
@@ -52,10 +53,16 @@ pub fn ensure_owner_only_file(path: &Path) -> io::Result<()> {
 }
 
 fn create_parents(path: &Path) -> io::Result<()> {
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => platform::create_parent_dirs(parent),
-        _ => Ok(()),
+    path.parent().map_or(Ok(()), create_private_dirs)
+}
+
+/// Creates `dir` and any missing parents so that only the current user can use them. Folders that
+/// already exist keep their permissions.
+pub fn create_private_dirs(dir: &Path) -> io::Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
     }
+    platform::create_private_dirs(dir)
 }
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -84,7 +91,8 @@ fn sibling_temp_path(target: &Path, attempt: u32) -> PathBuf {
 /// * **Windows**: Creates a fresh sibling temp file via `CREATE_NEW` with an explicit owner and a
 ///   Protected Owner-Only NTFS DACL (`O:<USER_SID>D:P(A;;GA;;;<USER_SID>)`, owned strictly by the
 ///   current user even when the process is elevated), writes + `FlushFileBuffers`, and atomically
-///   replaces `path` via `MoveFileExW`.
+///   replaces `path` via `MoveFileExW`. Missing parent directories are created with the same
+///   access, which everything created inside them inherits.
 /// * **Other targets**: Returns [`io::ErrorKind::Unsupported`] without touching the filesystem.
 pub fn write_owner_only_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     // Windows would silently stop reading the path at a NUL.
@@ -105,7 +113,7 @@ mod platform {
 
     /// Creates any missing components of `parent` with mode `0700`. Directories that already
     /// exist keep their current mode.
-    pub fn create_parent_dirs(parent: &Path) -> io::Result<()> {
+    pub fn create_private_dirs(parent: &Path) -> io::Result<()> {
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -237,6 +245,10 @@ pub mod windows {
             lp_overlapped: *mut c_void,
         ) -> i32;
         fn FlushFileBuffers(h_file: *mut c_void) -> i32;
+        fn CreateDirectoryW(
+            lp_path_name: *const u16,
+            lp_security_attributes: *const WinSecurityAttributes,
+        ) -> i32;
         fn MoveFileExW(
             lp_existing_file_name: *const u16,
             lp_new_file_name: *const u16,
@@ -359,8 +371,18 @@ pub mod windows {
         /// The explicit `O:` owner matters for elevated processes, whose default owner for new
         /// objects is `BUILTIN\Administrators`; a process may always name its own user SID.
         pub fn for_current_user() -> io::Result<Self> {
+            Self::granting(";GA")
+        }
+
+        /// The same for a folder. Files and folders created in it later inherit the access.
+        fn for_folder() -> io::Result<Self> {
+            Self::granting("OICI;FA")
+        }
+
+        /// `access` holds the inheritance flags and the rights of the only entry.
+        fn granting(access: &str) -> io::Result<Self> {
             let user_sid = current_user_sid_string()?;
-            let sddl = format!("O:{user_sid}D:P(A;;GA;;;{user_sid})");
+            let sddl = format!("O:{user_sid}D:P(A;{access};;;{user_sid})");
             let wide_sddl: Vec<u16> = sddl.encode_utf16().chain(core::iter::once(0)).collect();
 
             let mut sd: *mut c_void = null_mut();
@@ -602,8 +624,30 @@ pub mod windows {
         Ok(())
     }
 
-    pub(super) fn create_parent_dirs(parent: &Path) -> io::Result<()> {
-        std::fs::create_dir_all(parent)
+    pub(super) fn create_private_dirs(dir: &Path) -> io::Result<()> {
+        if dir.is_dir() {
+            return Ok(());
+        }
+        let dir = std::path::absolute(dir)?;
+        let sd = OwnerOnlySecurityDescriptor::for_folder()?;
+        let sa = sd.as_security_attributes();
+        let missing: Vec<&Path> = dir.ancestors().take_while(|d| !d.is_dir()).collect();
+        for dir in missing.into_iter().rev() {
+            let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+            if wide.contains(&0) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            wide.push(0);
+            // SAFETY: `wide` is NUL-terminated UTF-16 and `sa` borrows `sd`, which outlives the call.
+            if unsafe { CreateDirectoryW(wide.as_ptr(), &raw const sa) } == 0 {
+                let err = io::Error::last_os_error();
+                // Another process may have created it meanwhile.
+                if !dir.is_dir() {
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn create_new(wide: &[u16], sa: &WinSecurityAttributes) -> io::Result<OwnedHandle> {
@@ -713,7 +757,7 @@ mod platform {
 
     const UNSUPPORTED: &str = "owner-only file storage is not supported on this target";
 
-    pub fn create_parent_dirs(_parent: &Path) -> io::Result<()> {
+    pub fn create_private_dirs(_parent: &Path) -> io::Result<()> {
         Err(io::Error::new(io::ErrorKind::Unsupported, UNSUPPORTED))
     }
 
@@ -821,6 +865,43 @@ mod tests {
             "expected Protected Owner-Only DACL, got {sddl}"
         );
         Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn new_folders_and_what_others_create_in_them_are_private() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("score_private_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let inner = root.join("a").join("b");
+        write_owner_only_file(&inner.join("secret.bin"), b"secret")?;
+        // Created as SQLite creates its own files, without asking for any permissions.
+        std::fs::write(inner.join("plain"), b"x")?;
+        std::fs::create_dir(inner.join("folder"))?;
+        let sid = windows::current_user_sid_string()?;
+        for (path, protected) in [
+            (root.clone(), true),
+            (inner.clone(), true),
+            (inner.join("plain"), false),
+            (inner.join("folder"), false),
+        ] {
+            let sddl = windows::read_file_dacl_sddl(&path)?;
+            assert_eq!(sddl.contains("D:P"), protected, "{sddl}");
+            assert_eq!(sddl.matches('(').count(), 1, "{sddl}");
+            assert!(sddl.ends_with(&format!(";{sid})")), "{sddl}");
+        }
+        #[cfg(feature = "sqlite")]
+        {
+            let _open = crate::SqliteAuditSink::open_file(inner.join("audit.db"))
+                .map_err(io::Error::other)?;
+            for name in ["audit.db-wal", "audit.db-shm"] {
+                let sddl = windows::read_file_dacl_sddl(&inner.join(name))?;
+                assert_eq!(sddl.matches('(').count(), 1, "{sddl}");
+                assert!(sddl.ends_with(&format!(";{sid})")), "{sddl}");
+            }
+        }
+        assert!(write_owner_only_file(&root.join("c\0d").join("x"), b"x").is_err());
+        assert!(!root.join("c").exists());
+        std::fs::remove_dir_all(&root)
     }
 
     #[cfg(unix)]

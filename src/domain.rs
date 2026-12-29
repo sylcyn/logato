@@ -583,11 +583,12 @@ impl SignedAuditEntry {
     }
 
     /// Decrypts (when `Encrypted`) or decodes (when `PlaintextOptIn`) the inner [`AuditEvent`].
+    /// Fails if the entry shows another severity than its event.
     pub fn open_event(
         &self,
         decrypt_key: Option<&EncryptionKey>,
     ) -> Result<AuditEvent, ScoreError> {
-        match self.payload_mode {
+        let event = match self.payload_mode {
             AuditPayloadMode::Encrypted => {
                 let ek = decrypt_key.ok_or_else(|| {
                     ScoreError::Config(
@@ -598,12 +599,20 @@ impl SignedAuditEntry {
                     self.log_id,
                     self.seq,
                     &self.payload_bytes,
-                )?)
+                )?)?
             }
             AuditPayloadMode::PlaintextOptIn => {
-                AuditEvent::from_canonical_bytes(&self.payload_bytes)
+                AuditEvent::from_canonical_bytes(&self.payload_bytes)?
             }
+        };
+        // The severity outside the encryption is the one that searches and displays filter by.
+        if event.severity != self.severity {
+            return Err(ScoreError::ChainIntegrityViolation(format!(
+                "entry {} shows another severity than its event",
+                self.seq
+            )));
         }
+        Ok(event)
     }
 
     /// Encodes this entry into canonical binary bytes.
@@ -1068,6 +1077,28 @@ pub(crate) fn seq_after(seq: u64) -> Result<u64, ScoreError> {
     })
 }
 
+fn foreign_record() -> ScoreError {
+    ScoreError::ChainIntegrityViolation("a record belongs to another log".to_owned())
+}
+
+/// Checks that every removed range is signed and belongs to `log`.
+fn verify_pruned(
+    ranges: &[PrunedRangeSummary],
+    log: Option<LogId>,
+    resolve_vk: impl Fn(KeyId) -> Option<VerifyingKey>,
+) -> Result<(), ScoreError> {
+    for summary in ranges {
+        if log.is_some_and(|log| log != summary.log_id) {
+            return Err(foreign_record());
+        }
+        let vk = resolve_vk(summary.signer_key_id).ok_or_else(|| {
+            ScoreError::ChainIntegrityViolation("unknown pruned summary signing key".to_owned())
+        })?;
+        summary.verify(&vk)?;
+    }
+    Ok(())
+}
+
 /// Follows verified `pruned_ranges` from `expected_seq` towards `target_seq`. Every step moves
 /// forward, so this always ends.
 pub(crate) fn bridge_pruned(
@@ -1092,8 +1123,9 @@ pub(crate) fn bridge_pruned(
 
 /// Verifies that already verified cold `bundles` (ordered by `from_seq`) form one unbroken
 /// chain: every bundle must start exactly where the previous one ended, or be joined to it by
-/// signed [`PrunedRangeSummary`] attestations. When `tail` is given, the chain must also reach
-/// that hot [`AuditCheckpoint`], so a deleted trailing bundle is detected as well.
+/// signed [`PrunedRangeSummary`] attestations. Everything must belong to one log. When `tail` is
+/// given, the chain must also end exactly at that hot [`AuditCheckpoint`], so a deleted trailing
+/// bundle, or a database restored from an old backup, is detected as well.
 ///
 /// The oldest bundle may start at any sequence number because hard expiry legitimately removes
 /// the head of the archive. For the same reason a missing oldest bundle, or an empty archive,
@@ -1107,12 +1139,12 @@ pub fn verify_bundle_continuity(
     let Some(first) = bundles.first() else {
         return Ok(());
     };
-    for summary in pruned_ranges {
-        let vk = resolve_vk(summary.signer_key_id).ok_or_else(|| {
-            ScoreError::ChainIntegrityViolation("unknown pruned summary signing key".to_owned())
-        })?;
-        summary.verify(&vk)?;
+    if bundles.iter().any(|b| b.log_id != first.log_id)
+        || tail.is_some_and(|cp| cp.log_id != first.log_id)
+    {
+        return Err(foreign_record());
     }
+    verify_pruned(pruned_ranges, Some(first.log_id), &resolve_vk)?;
     let mut expected_seq = first.from_seq;
     let mut expected_prev = first.prev_hash;
     for bundle in bundles {
@@ -1143,11 +1175,9 @@ pub fn verify_bundle_continuity(
             after_checkpoint,
             pruned_ranges,
         )?;
-        if expected_seq < after_checkpoint
-            || (expected_seq == after_checkpoint && !same(&expected_prev, &cp.end_hash))
-        {
+        if expected_seq != after_checkpoint || !same(&expected_prev, &cp.end_hash) {
             return Err(ScoreError::ChainIntegrityViolation(format!(
-                "cold bundle chain does not reach checkpoint seq {} (ends before seq {expected_seq})",
+                "cold bundle chain does not end at checkpoint seq {} (ends before seq {expected_seq})",
                 cp.end_seq
             )));
         }
@@ -1223,16 +1253,13 @@ pub fn verify_audit_chain(
         (1, [0u8; 32])
     };
 
-    for summary in pruned_ranges {
-        let vk = resolve_vk(summary.signer_key_id).ok_or_else(|| {
-            ScoreError::ChainIntegrityViolation("unknown pruned summary signing key".to_owned())
-        })?;
-        summary.verify(&vk)?;
-    }
+    let log = anchor
+        .map(|cp| cp.log_id)
+        .or_else(|| entries.first().map(|e| e.log_id));
+    verify_pruned(pruned_ranges, log, &resolve_vk)?;
 
-    let mut log = anchor.map(|cp| cp.log_id);
     for entry in entries {
-        if *log.get_or_insert(entry.log_id) != entry.log_id {
+        if log != Some(entry.log_id) {
             return Err(ScoreError::ChainIntegrityViolation(format!(
                 "entry {} belongs to another log",
                 entry.seq
@@ -1284,6 +1311,10 @@ pub fn verify_audit_chain(
 
 /// Checks a newly observed chain tip against a client's previously cached `(seq, hash)` checkpoint
 /// to catch server tail-truncation or history forks immediately.
+///
+/// A fork is found only if `entries` still holds `last_seen_seq` or it is the tip. If that entry was
+/// archived, this returns `Ok`. [`crate::ScoreLoggerBuilder::resume_with_anchor`] also compares
+/// with the checkpoint.
 pub fn verify_no_rollback(
     last_seen_seq: u64,
     last_seen_hash: [u8; 32],
@@ -1449,8 +1480,16 @@ mod tests {
     }
 
     fn pruned(from_seq: u64, to_seq: u64) -> Result<PrunedRangeSummary, ScoreError> {
+        pruned_in(LOG, from_seq, to_seq)
+    }
+
+    fn pruned_in(
+        log_id: LogId,
+        from_seq: u64,
+        to_seq: u64,
+    ) -> Result<PrunedRangeSummary, ScoreError> {
         let mut summary = PrunedRangeSummary {
-            log_id: LOG,
+            log_id,
             from_seq,
             to_seq,
             prev_hash: [2; 32],
@@ -1462,7 +1501,7 @@ mod tests {
             signature: [0; 64],
         };
         let digest = hash(&pruned_message(
-            LOG,
+            log_id,
             from_seq,
             to_seq,
             &summary.prev_hash,
@@ -1503,6 +1542,53 @@ mod tests {
         assert!(verify(&[pruned(5, 4)?]).is_err());
         assert!(verify(&[pruned(5, 7)?]).is_err());
         assert!(verify(&[pruned(5, u64::MAX)?]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn records_of_another_log_are_refused() -> Result<(), ScoreError> {
+        const OTHER: LogId = LogId::from_bytes([9; 32]);
+        let first = entry(1, [0; 32])?;
+        let tail = |log| AuditCheckpoint::sign(log, 1, first.entry_hash, 1, None, &signer());
+        let bundles = [AuditBundle::seal_window(vec![first.clone()], &signer())?];
+        for (log, accepted) in [(LOG, true), (OTHER, false)] {
+            // It joins nothing, so only its log can be wrong.
+            let range = [pruned_in(log, 50, 60)?];
+            let entries = [first.clone()];
+            let chain = verify_audit_chain(&entries, None, &range, resolve);
+            assert_eq!(chain.is_ok(), accepted);
+            let empty = verify_audit_chain(&[], Some(&tail(LOG)?), &range, resolve);
+            assert_eq!(empty.is_ok(), accepted);
+            let archive = verify_bundle_continuity(&bundles, &range, None, resolve);
+            assert_eq!(archive.is_ok(), accepted);
+            let ends = verify_bundle_continuity(&bundles, &[], Some(&tail(log)?), resolve);
+            assert_eq!(ends.is_ok(), accepted);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_entry_cannot_show_another_severity_than_its_event() -> Result<(), ScoreError> {
+        let key = EncryptionKey::generate()?;
+        for key in [None, Some(&key)] {
+            let event = AuditEvent::critical("a");
+            let mut entry = SignedAuditEntry::create(1, LOG, 1, [0; 32], &event, key, &signer())?;
+            assert_eq!(entry.open_event(key)?, event);
+            entry.severity = AuditSeverity::Debug;
+            entry.entry_hash = hash(&entry_message(
+                1,
+                LOG,
+                1,
+                entry.severity,
+                entry.payload_mode,
+                &entry.prev_hash,
+                entry.signer_key_id,
+                &entry.payload_bytes,
+            )?);
+            entry.signature = signer().sign(&entry.entry_hash);
+            entry.verify(&signer().verifying_key())?;
+            assert!(entry.open_event(key).is_err());
+        }
         Ok(())
     }
 

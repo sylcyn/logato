@@ -171,8 +171,14 @@ impl EncryptionKey {
     /// Encrypts `plain` for entry `seq` of `log`. It opens nowhere else.
     pub(crate) fn seal(&self, log: LogId, seq: u64, plain: &[u8]) -> Result<Vec<u8>, ScoreError> {
         let len = u32::try_from(plain.len()).map_err(|_| ScoreError::InvalidEncoding)?;
-        let used = plain.len() + 4;
-        let mut padded = Zeroizing::new(vec![0u8; used.next_multiple_of(BUCKET)]);
+        let used = plain
+            .len()
+            .checked_add(4)
+            .ok_or(ScoreError::InvalidEncoding)?;
+        let size = used
+            .checked_next_multiple_of(BUCKET)
+            .ok_or(ScoreError::InvalidEncoding)?;
+        let mut padded = Zeroizing::new(vec![0u8; size]);
         padded[..4].copy_from_slice(&len.to_be_bytes());
         padded[4..used].copy_from_slice(plain);
 

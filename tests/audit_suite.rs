@@ -2002,3 +2002,171 @@ fn a_quiet_console_leaves_the_stored_log_whole() -> Result<(), ScoreError> {
     assert_eq!(tip.tip_seq, 3);
     Ok(())
 }
+
+#[test]
+fn an_archive_ahead_of_a_restored_database_is_reported() -> Result<(), ScoreError> {
+    let signer = seeded_signer(5);
+    let vk = signer.verifying_key();
+    let resolve = move |kid| (kid == vk.key_id()).then_some(vk);
+    let chain = plain_chain(&signer, &[DAY_MS, 2 * DAY_MS, 3 * DAY_MS, 4 * DAY_MS])?;
+    let (full, cold) = (MemoryAuditSink::new(), MemoryColdBundleStore::new());
+    for e in &chain {
+        full.write_entry(e)?;
+    }
+    let run = |hot: &MemoryAuditSink, policy, day: u64| {
+        score::execute_retention(policy, LOG, hot, &cold, &signer, day * DAY_MS)
+    };
+    assert_eq!(
+        run(&full, daily_policy(365), 10)?.cold_continuity_error,
+        None
+    );
+
+    let old_checkpoint =
+        score::AuditCheckpoint::sign(LOG, 2, chain[1].entry_hash, 1, None, &signer)?;
+    assert!(
+        score::verify_bundle_continuity(
+            &cold.list_bundles(LOG)?,
+            &[],
+            Some(&old_checkpoint),
+            resolve
+        )
+        .is_err()
+    );
+    for checkpoint in [None, Some(&old_checkpoint)] {
+        let restored = |entries: &[SignedAuditEntry]| {
+            let hot = MemoryAuditSink::new();
+            if let Some(cp) = checkpoint {
+                hot.save_checkpoint(cp)?;
+            }
+            for e in entries {
+                hot.write_entry(e)?;
+            }
+            // Nothing is old enough to archive again.
+            run(&hot, RetentionPolicy::default(), 10)
+        };
+        let from = checkpoint.map_or(0, |_| 2);
+        assert!(restored(&[])?.cold_continuity_error.is_some());
+        assert!(restored(&chain[from..3])?.cold_continuity_error.is_some());
+        // An interrupted run leaves the same archive, but the database still has every entry.
+        assert_eq!(restored(&chain[from..])?.cold_continuity_error, None);
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn archive_files_are_private_and_only_genuine_ones_are_read() -> Result<(), ScoreError> {
+    let failed = |e: std::io::Error| ScoreError::Storage(e.to_string());
+    let root = std::env::temp_dir().join(format!("score_archive_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("archive");
+    let cold = score::FileColdBundleStore::open_dir(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for made in [&root, &dir] {
+            let mode = std::fs::metadata(made).map_err(failed)?.permissions();
+            assert_eq!(mode.mode() & 0o777, 0o700);
+        }
+    }
+    let signer = seeded_signer(6);
+    for e in plain_chain(&signer, &[DAY_MS, 2 * DAY_MS])? {
+        cold.put_bundle(&AuditBundle::seal_window(vec![e], &signer)?)?;
+    }
+    let count = || {
+        cold.list_readable_bundles(LOG)
+            .map(|(read, skipped)| (read.len(), skipped))
+    };
+    assert_eq!(count()?, (2, 0));
+
+    let genuine = std::fs::read_dir(&dir)
+        .map_err(failed)?
+        .next()
+        .ok_or(ScoreError::InvalidEncoding)?
+        .map_err(failed)?
+        .path();
+    std::fs::copy(&genuine, dir.join("copy.scbd")).map_err(failed)?;
+    assert_eq!(count()?, (2, 1));
+    std::fs::create_dir(dir.join("folder.scbd")).map_err(failed)?;
+    assert_eq!(count()?, (2, 2));
+    std::fs::File::create(dir.join("huge.scbd"))
+        .and_then(|f| f.set_len(256 * 1024 * 1024 + 1))
+        .map_err(failed)?;
+    assert_eq!(count()?, (2, 3));
+    // Deleting a link would leave the archive itself behind.
+    #[cfg(unix)]
+    {
+        let elsewhere = root.join("moved");
+        std::fs::rename(&genuine, &elsewhere).map_err(failed)?;
+        std::os::unix::fs::symlink(&elsewhere, &genuine).map_err(failed)?;
+        assert_eq!(count()?, (1, 4));
+    }
+    assert!(cold.list_bundles(LOG).is_err());
+    std::fs::remove_dir_all(root).map_err(failed)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn closing_reports_every_accepted_entry_that_was_not_stored() -> Result<(), ScoreError> {
+    let entry = &plain_chain(&seeded_signer(7), &[1])?[0];
+    for _ in 0..3_000 {
+        let sink = AsyncAuditSink::new(Arc::new(FullDisk), 4, BackpressurePolicy::Block);
+        let start = std::sync::Barrier::new(2);
+        let (accepted, closed) = std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                start.wait();
+                sink.write_entry(entry).is_ok()
+            });
+            start.wait();
+            let closed = sink.close_and_flush();
+            (writer.join(), closed)
+        });
+        assert!(
+            !accepted.unwrap_or(true) || closed.is_err(),
+            "an accepted entry was lost without an error"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_background_writer_reports_its_first_error() -> Result<(), ScoreError> {
+    struct Failing;
+    impl AuditSink for Failing {
+        fn write_entry(&self, entry: &SignedAuditEntry) -> Result<(), ScoreError> {
+            Err(ScoreError::Storage(entry.seq.to_string()))
+        }
+    }
+    let sink = AsyncAuditSink::new(Arc::new(Failing), 4, BackpressurePolicy::Block);
+    for e in plain_chain(&seeded_signer(8), &[1, 2, 3])? {
+        sink.write_entry(&e)?;
+    }
+    assert!(matches!(sink.flush(), Err(ScoreError::Storage(e)) if e == "1"));
+    sink.close_and_flush()
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn sqlite_refuses_numbers_it_cannot_order() -> Result<(), ScoreError> {
+    let sink = Arc::new(score::SqliteAuditSink::open_in_memory()?);
+    let signer = seeded_signer(9);
+    let largest = i64::MAX.cast_unsigned();
+    let entry = |seq, time| {
+        let event = AuditEvent::info("a");
+        SignedAuditEntry::create(seq, LOG, time, [0; 32], &event, None, &signer)
+    };
+    assert!(sink.write_entry(&entry(largest + 1, 1)?).is_err());
+    assert!(sink.write_entry(&entry(1, largest + 1)?).is_err());
+    let checkpoint = |seq| score::AuditCheckpoint::sign(LOG, seq, [0; 32], 1, None, &signer);
+    assert!(sink.save_checkpoint(&checkpoint(largest + 1)?).is_err());
+    assert!(sink.commit_checkpoint(&checkpoint(largest + 1)?).is_err());
+
+    sink.write_entry(&entry(1, 1)?)?;
+    sink.write_entry(&entry(largest, largest)?)?;
+    assert_eq!(sink.latest_tip(LOG)?.0, largest);
+    let above = sink.list_entries_range(LOG, largest + 1, u64::MAX, false, 5)?;
+    assert_eq!(above.len(), 0);
+    assert_eq!(sink.delete_entries_up_to(LOG, u64::MAX)?, 2);
+    Ok(())
+}

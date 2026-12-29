@@ -123,8 +123,8 @@ let report = log.compact("data/archive", policy)?;
 ```
 
 Check the report each time. `rejected_bundles` and `unreadable_bundles` show damaged archives, which
-are never deleted. `cold_continuity_error` shows a missing archive, unless it was the oldest, which
-looks the same as an expired one.
+are never deleted. `cold_continuity_error` shows a missing archive, or a database that was restored
+from an old backup. It cannot show a missing *oldest* archive, which looks the same as an expired one.
 
 Searches leave out archived entries unless you add `.with_cold_bundles(...)`.
 
@@ -217,8 +217,8 @@ logger.info("worker.started")?;
   over, Score cannot protect new entries.
 - Anyone who can read the file can see each entry's time, severity, number and rough size, and can
   confirm a guess at the log's name.
-- On Windows, SQLite's temporary files take the permissions of the folder. Use a folder that only the
-  owner can read.
+- On Windows, SQLite's temporary files take the permissions of the folder. Score makes the folders it
+  creates private. If yours already exists, make sure only its owner can read it.
 - An event can hold up to 1 MiB.
 
 ## Proofs

@@ -369,7 +369,7 @@ fn any_checkpoint() -> AuditCheckpoint {
 
 fn any_range() -> PrunedRangeSummary {
     PrunedRangeSummary {
-        log_id: LogId::from_bytes([0; 32]),
+        log_id: LogId::from_bytes(kani::any()),
         from_seq: kani::any(),
         to_seq: kani::any(),
         prev_hash: kani::any(),
@@ -442,7 +442,8 @@ fn removed_ranges_join_up() {
     }
 }
 
-/// A gap in a log passes only if a signed range covers all of it. One entry and one range.
+/// A gap in a log passes only if a signed range of the same log covers all of it. One entry and one
+/// range.
 #[kani::proof]
 #[kani::unwind(34)]
 #[kani::stub(SignedAuditEntry::verify, entry_is_signed)]
@@ -455,6 +456,7 @@ fn a_gap_needs_a_signed_range() {
     let checked = ManuallyDrop::new(verify_audit_chain(&entries, Some(&start), &ranges, resolve));
     if checked.is_ok() {
         let (entry, range) = (&entries[0], &ranges[0]);
+        assert!(range.log_id == entry.log_id && start.log_id == entry.log_id);
         let follows = |seq: u64, hash: &[u8; 32], next: u64, prev: &[u8; 32]| {
             next > seq && next - seq == 1 && equal(hash, prev)
         };

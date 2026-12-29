@@ -8,7 +8,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use crate::domain::SignedAuditEntry;
@@ -25,13 +25,15 @@ pub enum BackpressurePolicy {
     Block,
     /// Non-blocking burst mode: drops newly arriving entries when full and increments
     /// [`AsyncAuditSink::dropped_count`].
+    ///
+    /// Use it only for a display. A store that misses one entry never verifies again, because a
+    /// dropped entry looks the same as a deleted one.
     DropNewest,
 }
 
 enum WorkerCommand {
     Write(Box<SignedAuditEntry>),
     Flush(mpsc::Sender<Result<(), ScoreError>>),
-    Shutdown,
 }
 
 /// Non-blocking background [`AuditSink`] decorator wrapping any inner sink (e.g., `SqliteAuditSink`).
@@ -42,7 +44,7 @@ pub struct AsyncAuditSink {
     policy: BackpressurePolicy,
     written: Arc<AtomicU64>,
     dropped: Arc<AtomicU64>,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    worker: Mutex<Option<JoinHandle<Result<(), ScoreError>>>>,
 }
 
 impl AsyncAuditSink {
@@ -54,24 +56,22 @@ impl AsyncAuditSink {
         let worker_written = Arc::clone(&written);
 
         let handle = thread::spawn(move || {
-            let mut last_err: Option<ScoreError> = None;
+            // The first failure since the last flush. Later ones usually follow from it.
+            let mut failed = Ok(());
             while let Ok(cmd) = rx.recv() {
                 match cmd {
                     WorkerCommand::Write(entry) => match inner.write_entry(&entry) {
                         Ok(()) => {
                             worker_written.fetch_add(1, Ordering::Relaxed);
                         }
-                        Err(e) => {
-                            last_err = Some(e);
-                        }
+                        Err(e) => failed = failed.and(Err(e)),
                     },
                     WorkerCommand::Flush(ack) => {
-                        let res = last_err.take().map_or(Ok(()), Err);
-                        let _ = ack.send(res);
+                        let _ = ack.send(std::mem::replace(&mut failed, Ok(())));
                     }
-                    WorkerCommand::Shutdown => break,
                 }
             }
+            failed
         });
 
         Self {
@@ -104,7 +104,7 @@ impl AsyncAuditSink {
             guard.clone()
         };
         let Some(tx) = sender else {
-            return Ok(());
+            return self.join_worker();
         };
         let (ack_tx, ack_rx) = mpsc::channel();
         tx.send(WorkerCommand::Flush(ack_tx))
@@ -114,20 +114,30 @@ impl AsyncAuditSink {
             .map_err(|_| ScoreError::Storage("async audit flush interrupted".to_owned()))?
     }
 
-    /// Gracefully flushes all queued entries and joins the background worker thread.
+    /// Refuses new entries, writes every accepted one, and returns the first background error that
+    /// was not reported yet.
     pub fn close_and_flush(&self) -> Result<(), ScoreError> {
-        let flush_res = self.flush();
-        if let Ok(mut guard) = self.tx.lock()
-            && let Some(tx) = guard.take()
-        {
-            let _ = tx.send(WorkerCommand::Shutdown);
-        }
-        if let Ok(mut handle_guard) = self.worker.lock()
-            && let Some(handle) = handle_guard.take()
-        {
-            let _ = handle.join();
-        }
-        flush_res
+        // The worker ends when the last sender is gone. That includes a copy held by a call to
+        // `write_entry` that is still running, so its entry is written too.
+        drop(
+            self.tx
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
+        self.join_worker()
+    }
+
+    /// Waits for the worker to end. Only the first caller gets its error.
+    fn join_worker(&self) -> Result<(), ScoreError> {
+        let mut worker = self.worker.lock().unwrap_or_else(PoisonError::into_inner);
+        worker.take().map_or(Ok(()), |handle| {
+            handle.join().unwrap_or_else(|_| {
+                Err(ScoreError::Storage(
+                    "the background audit writer panicked".to_owned(),
+                ))
+            })
+        })
     }
 }
 
