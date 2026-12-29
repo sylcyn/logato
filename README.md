@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/logato-white.svg">
+    <img src=".github/logato-black.svg" alt="Logato logo" width="160">
+  </picture>
+</p>
+
 # Logato
 
 Logato is an audit log for Rust applications. It records who did what and when, in one local SQLite
