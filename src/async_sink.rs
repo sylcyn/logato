@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use crate::domain::SignedAuditEntry;
-use crate::error::ScoreError;
+use crate::error::LogatoError;
 use crate::sinks::AuditSink;
 
 /// Queue saturation behavior for [`AsyncAuditSink`].
@@ -33,7 +33,7 @@ pub enum BackpressurePolicy {
 
 enum WorkerCommand {
     Write(Box<SignedAuditEntry>),
-    Flush(mpsc::Sender<Result<(), ScoreError>>),
+    Flush(mpsc::Sender<Result<(), LogatoError>>),
 }
 
 /// Non-blocking background [`AuditSink`] decorator wrapping any inner sink (e.g., `SqliteAuditSink`).
@@ -44,7 +44,7 @@ pub struct AsyncAuditSink {
     policy: BackpressurePolicy,
     written: Arc<AtomicU64>,
     dropped: Arc<AtomicU64>,
-    worker: Mutex<Option<JoinHandle<Result<(), ScoreError>>>>,
+    worker: Mutex<Option<JoinHandle<Result<(), LogatoError>>>>,
 }
 
 impl AsyncAuditSink {
@@ -95,12 +95,12 @@ impl AsyncAuditSink {
 
     /// Blocks until every previously enqueued entry has been written to the wrapped sink,
     /// surfacing any background sink error.
-    pub fn flush(&self) -> Result<(), ScoreError> {
+    pub fn flush(&self) -> Result<(), LogatoError> {
         let sender = {
             let guard = self
                 .tx
                 .lock()
-                .map_err(|_| ScoreError::Storage("async sink lock poisoned".to_owned()))?;
+                .map_err(|_| LogatoError::Storage("async sink lock poisoned".to_owned()))?;
             guard.clone()
         };
         let Some(tx) = sender else {
@@ -108,15 +108,15 @@ impl AsyncAuditSink {
         };
         let (ack_tx, ack_rx) = mpsc::channel();
         tx.send(WorkerCommand::Flush(ack_tx))
-            .map_err(|_| ScoreError::Storage("async audit worker disconnected".to_owned()))?;
+            .map_err(|_| LogatoError::Storage("async audit worker disconnected".to_owned()))?;
         ack_rx
             .recv()
-            .map_err(|_| ScoreError::Storage("async audit flush interrupted".to_owned()))?
+            .map_err(|_| LogatoError::Storage("async audit flush interrupted".to_owned()))?
     }
 
     /// Refuses new entries, writes every accepted one, and returns the first background error that
     /// was not reported yet.
-    pub fn close_and_flush(&self) -> Result<(), ScoreError> {
+    pub fn close_and_flush(&self) -> Result<(), LogatoError> {
         // The worker ends when the last sender is gone. That includes a copy held by a call to
         // `write_entry` that is still running, so its entry is written too.
         drop(
@@ -129,11 +129,11 @@ impl AsyncAuditSink {
     }
 
     /// Waits for the worker to end. Only the first caller gets its error.
-    fn join_worker(&self) -> Result<(), ScoreError> {
+    fn join_worker(&self) -> Result<(), LogatoError> {
         let mut worker = self.worker.lock().unwrap_or_else(PoisonError::into_inner);
         worker.take().map_or(Ok(()), |handle| {
             handle.join().unwrap_or_else(|_| {
-                Err(ScoreError::Storage(
+                Err(LogatoError::Storage(
                     "the background audit writer panicked".to_owned(),
                 ))
             })
@@ -142,22 +142,24 @@ impl AsyncAuditSink {
 }
 
 impl AuditSink for AsyncAuditSink {
-    fn write_entry(&self, entry: &SignedAuditEntry) -> Result<(), ScoreError> {
+    fn write_entry(&self, entry: &SignedAuditEntry) -> Result<(), LogatoError> {
         let sender = {
             let guard = self
                 .tx
                 .lock()
-                .map_err(|_| ScoreError::Storage("async sink lock poisoned".to_owned()))?;
+                .map_err(|_| LogatoError::Storage("async sink lock poisoned".to_owned()))?;
             guard.clone()
         };
         let Some(tx) = sender else {
-            return Err(ScoreError::Storage("async audit sink is closed".to_owned()));
+            return Err(LogatoError::Storage(
+                "async audit sink is closed".to_owned(),
+            ));
         };
 
         match self.policy {
             BackpressurePolicy::Block => tx
                 .send(WorkerCommand::Write(Box::new(entry.clone())))
-                .map_err(|_| ScoreError::Storage("async audit worker disconnected".to_owned())),
+                .map_err(|_| LogatoError::Storage("async audit worker disconnected".to_owned())),
             BackpressurePolicy::DropNewest => {
                 match tx.try_send(WorkerCommand::Write(Box::new(entry.clone()))) {
                     Ok(()) => Ok(()),
@@ -165,7 +167,7 @@ impl AuditSink for AsyncAuditSink {
                         self.dropped.fetch_add(1, Ordering::Relaxed);
                         Ok(())
                     }
-                    Err(TrySendError::Disconnected(_)) => Err(ScoreError::Storage(
+                    Err(TrySendError::Disconnected(_)) => Err(LogatoError::Storage(
                         "async audit worker disconnected".to_owned(),
                     )),
                 }

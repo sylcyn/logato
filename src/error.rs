@@ -1,12 +1,12 @@
-//! Structured error types for `score`.
+//! Structured error types for `logato`.
 
 use core::fmt;
 
 use crate::domain::SignedAuditEntry;
 
-/// Errors returned by `score` audit logging, verification, sink I/O, and retention compaction.
+/// Errors returned by `logato` audit logging, verification, sink I/O, and retention compaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ScoreError {
+pub enum LogatoError {
     /// Signing, verification, encryption or decryption failed.
     Crypto(&'static str),
     /// Logger configuration is incomplete or invalid (e.g., no encryption key and no plaintext opt-in).
@@ -24,7 +24,7 @@ pub enum ScoreError {
     },
     /// At least one sink accepted `entry` (so the hash-chain tip advanced to `entry.seq`),
     /// while one or more sibling sinks failed. Callers should backfill failed sink(s) with
-    /// `entry` directly instead of calling `ScoreLogger::log` again (which would allocate `seq + 1`).
+    /// `entry` directly instead of calling `AuditLogger::log` again (which would allocate `seq + 1`).
     PartialWrite {
         /// Signed audit entry already persisted by `succeeded_sinks` sink(s).
         entry: Box<SignedAuditEntry>,
@@ -32,17 +32,17 @@ pub enum ScoreError {
         succeeded_sinks: usize,
         /// Number of sinks that returned an error.
         failed_sinks: usize,
-        /// 0-based indices (matching registration order on `ScoreLoggerBuilder`) of sinks that
+        /// 0-based indices (matching registration order on `AuditLoggerBuilder`) of sinks that
         /// failed so callers can target backfill strictly to the failed sink(s).
         failed_sink_indices: Vec<usize>,
         /// First sink error encountered.
-        cause: Box<ScoreError>,
+        cause: Box<LogatoError>,
     },
     /// Invalid or unsupported wire payload.
     InvalidEncoding,
 }
 
-impl fmt::Display for ScoreError {
+impl fmt::Display for LogatoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Crypto(msg) => write!(f, "audit cryptography error: {msg}"),
@@ -74,4 +74,4 @@ impl fmt::Display for ScoreError {
     }
 }
 
-impl std::error::Error for ScoreError {}
+impl std::error::Error for LogatoError {}

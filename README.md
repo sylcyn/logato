@@ -1,6 +1,6 @@
-# Score
+# Logato
 
-Score is an audit log for Rust applications. It records who did what and when, in one local SQLite
+Logato is an audit log for Rust applications. It records who did what and when, in one local SQLite
 file.
 
 - **Encrypted.** What happened, who did it and every detail are encrypted before they are stored.
@@ -9,11 +9,11 @@ file.
 
 ## Install
 
-Score is not on crates.io. Add it from GitHub and pin a commit:
+Logato is not on crates.io. Add it from GitHub and pin a commit:
 
 ```toml
 [dependencies]
-score = { git = "https://github.com/sylcyn/score", rev = "<commit>" }
+logato = { git = "https://github.com/sylcyn/logato", rev = "<commit>" }
 ```
 
 It needs Rust 1.100.1 or later and a C compiler, which builds SQLite.
@@ -21,10 +21,10 @@ It needs Rust 1.100.1 or later and a C compiler, which builds SQLite.
 ## Use
 
 ```rust
-use score::{AuditEvent, Keys, Score};
+use logato::{AuditEvent, Keys, Logato};
 
 let keys = Keys::generate()?; // First run only. See "Keep the keys".
-let log = Score::open("data/audit.db", "my-app", keys)?;
+let log = Logato::open("data/audit.db", "my-app", keys)?;
 
 log.info("backup.completed")?;
 log.record(
@@ -44,7 +44,7 @@ log.verify()?;
 - When a call returns without an error, the entry is on disk.
 - The severities are `debug`, `info`, `notice`, `warn` and `critical`.
 - An attribute is text, a whole number or a `bool`.
-- Share one `Score` between threads. Do not open the same log twice at once.
+- Share one `Logato` between threads. Do not open the same log twice at once.
 
 Run a full example with `cargo run --example quickstart`.
 
@@ -58,7 +58,7 @@ beside the log:
 let saved = Keys::generate()?.to_bytes();
 
 // Every run
-let log = Score::open("data/audit.db", "my-app", Keys::from_bytes(&saved))?;
+let log = Logato::open("data/audit.db", "my-app", Keys::from_bytes(&saved))?;
 ```
 
 Without the keys the log cannot be read or continued. There is no recovery.
@@ -73,7 +73,7 @@ somewhere else and open the log with it:
 let anchor = log.anchor()?; // `anchor.to_bytes()` gives 40 bytes to save
 drop(log);
 
-let log = Score::open_at("data/audit.db", "my-app", keys, anchor)?;
+let log = Logato::open_at("data/audit.db", "my-app", keys, anchor)?;
 ```
 
 ### Add details to several events
@@ -146,7 +146,7 @@ entry, so it can be checked against the log.
 The log itself stays encrypted:
 
 ```rust
-let mut log = Score::open("data/audit.db", "my-app", keys)?;
+let mut log = Logato::open("data/audit.db", "my-app", keys)?;
 if cfg!(debug_assertions) {
     log = log.with_plaintext_file("data/audit.dev.jsonl")?;
 }
@@ -157,8 +157,8 @@ control, and delete it when you no longer need it.
 
 - It is a copy, not proof. `verify` never reads it and `compact` never shortens it.
 - A line that cannot be written is left out without an error, because the entry is already in the log.
-- Score makes a new file private to you. If the file already exists, check who can read it.
-- A settings file cannot turn it on. In the full logger, `ScoreLogger::builder` has it too.
+- Logato makes a new file private to you. If the file already exists, check who can read it.
+- A settings file cannot turn it on. In the full logger, `AuditLogger::builder` has it too.
 
 ### Read settings from a file
 
@@ -181,7 +181,7 @@ is an error:
 
 ```rust
 let settings: Settings = serde_json::from_str(&text)?;
-let log = Score::open_with(&settings, SettingsLimits::default(), keys, Some(anchor))?;
+let log = Logato::open_with(&settings, SettingsLimits::default(), keys, Some(anchor))?;
 
 if let Some(archive) = &settings.archive {
     log.compact(&archive.folder, archive.policy())?;
@@ -203,11 +203,11 @@ Pass `&log` to the code that needs it. When that is not practical, keep it in a 
 
 ## The full logger
 
-`ScoreLogger` writes to several destinations, lets several people sign their own entries, and accepts
+`AuditLogger` writes to several destinations, lets several people sign their own entries, and accepts
 your own storage and clock:
 
 ```rust
-let logger = ScoreLogger::builder(LogId::named("my-app"), SigningKey::generate()?)
+let logger = AuditLogger::builder(LogId::named("my-app"), SigningKey::generate()?)
     .encrypted_with(EncryptionKey::generate()?)
     .write_to(Arc::new(MemoryAuditSink::new()))
     .write_to(Arc::new(
@@ -223,8 +223,8 @@ logger.info("worker.started")?;
 - **Background writing.** With `write_to_async`, a call returns before the entry is stored. Call
   `close_and_flush` before the program ends and check its result.
 - **Clock.** `with_clock` replaces the system clock, for example in tests. It is required in a browser.
-- **Without SQLite.** Set `default-features = false` to build without C code. This leaves out `Score`
-  and keeps `ScoreLogger`.
+- **Without SQLite.** Set `default-features = false` to build without C code. This leaves out `Logato`
+  and keeps `AuditLogger`.
 
 `cargo run --example pipeline` shows several of these together.
 

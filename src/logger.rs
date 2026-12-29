@@ -1,4 +1,4 @@
-//! Fluent [`ScoreLogger`] pipeline fanning signed, hash-chained audit entries out
+//! Fluent [`AuditLogger`] pipeline fanning signed, hash-chained audit entries out
 //! to any number of pluggable [`AuditSink`]s.
 
 use std::collections::BTreeMap;
@@ -12,7 +12,7 @@ use crate::crypto::{EncryptionKey, SigningKey, VerifyingKey, same};
 use crate::domain::{
     AttrValue, AuditEvent, AuditSeverity, ChainAnchor, SignedAuditEntry, seq_after, shorthands,
 };
-use crate::error::ScoreError;
+use crate::error::LogatoError;
 use crate::id::{KeyId, LogId, TraceId};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::query::AuditRecord;
@@ -21,9 +21,9 @@ use crate::sinks::{AuditSink, ColdBundleStore, HotAuditStore};
 use crate::trace::{AuditTrace, AuditTraceBuilder, TraceContext, bound_trace_event};
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn open_plaintext_file(path: &std::path::Path) -> Result<std::fs::File, ScoreError> {
+pub fn open_plaintext_file(path: &std::path::Path) -> Result<std::fs::File, LogatoError> {
     crate::files::open_plaintext_log(path)
-        .map_err(|e| ScoreError::Storage(format!("opening the plaintext file failed: {e}")))
+        .map_err(|e| LogatoError::Storage(format!("opening the plaintext file failed: {e}")))
 }
 
 /// Verified head of a stored chain plus the `(seq, hash)` its checkpoint covers.
@@ -41,24 +41,24 @@ fn verified_stored_head<H: HotAuditStore>(
     store: &H,
     log_id: LogId,
     resolve_vk: impl Fn(KeyId) -> Option<VerifyingKey>,
-) -> Result<StoredHead, ScoreError> {
+) -> Result<StoredHead, LogatoError> {
     let mut checkpoint_tip = (0u64, [0u8; 32]);
     if let Some(cp) = store.latest_checkpoint(log_id)? {
         let vk = resolve_vk(cp.signer_key_id).ok_or_else(|| {
-            ScoreError::ChainIntegrityViolation("unknown checkpoint signing key".to_owned())
+            LogatoError::ChainIntegrityViolation("unknown checkpoint signing key".to_owned())
         })?;
         cp.verify(&vk)?;
         checkpoint_tip = (cp.end_seq, cp.end_hash);
     }
     let verify_entry = |entry: &SignedAuditEntry| {
         if entry.log_id != log_id {
-            return Err(ScoreError::ChainIntegrityViolation(format!(
+            return Err(LogatoError::ChainIntegrityViolation(format!(
                 "stored entry {} belongs to another log",
                 entry.seq
             )));
         }
         let vk = resolve_vk(entry.signer_key_id).ok_or_else(|| {
-            ScoreError::ChainIntegrityViolation(format!(
+            LogatoError::ChainIntegrityViolation(format!(
                 "unknown signer key for entry {}",
                 entry.seq
             ))
@@ -78,7 +78,7 @@ fn verified_stored_head<H: HotAuditStore>(
     if last.seq <= checkpoint_tip.0 {
         // Rows an interrupted compaction left behind; the checkpoint already covers them.
         if last.seq == checkpoint_tip.0 && !same(&last.entry_hash, &checkpoint_tip.1) {
-            return Err(ScoreError::ChainIntegrityViolation(format!(
+            return Err(LogatoError::ChainIntegrityViolation(format!(
                 "stored entry {} conflicts with the signed checkpoint",
                 last.seq
             )));
@@ -97,7 +97,7 @@ fn verified_stored_head<H: HotAuditStore>(
         _ => checkpoint_tip,
     };
     if last.seq != predecessor.0.saturating_add(1) || !same(&last.prev_hash, &predecessor.1) {
-        return Err(ScoreError::ChainIntegrityViolation(format!(
+        return Err(LogatoError::ChainIntegrityViolation(format!(
             "stored entry {} is not linked to its predecessor",
             last.seq
         )));
@@ -119,24 +119,24 @@ enum PayloadSecurity {
 type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 #[cfg(not(target_arch = "wasm32"))]
-fn system_clock() -> Result<u64, ScoreError> {
+fn system_clock() -> Result<u64, LogatoError> {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
         .and_then(|now| u64::try_from(now.as_millis()).ok())
-        .ok_or_else(|| ScoreError::Config("the system clock is before 1970".to_owned()))
+        .ok_or_else(|| LogatoError::Config("the system clock is before 1970".to_owned()))
 }
 
 /// `build` refuses a logger without a clock here, so this is not reached.
 #[cfg(target_arch = "wasm32")]
-fn system_clock() -> Result<u64, ScoreError> {
-    Err(ScoreError::Config(
+fn system_clock() -> Result<u64, LogatoError> {
+    Err(LogatoError::Config(
         "set a clock with with_clock(...)".to_owned(),
     ))
 }
 
-/// Fluent builder for [`ScoreLogger`].
-pub struct ScoreLoggerBuilder {
+/// Fluent builder for [`AuditLogger`].
+pub struct AuditLoggerBuilder {
     log_id: LogId,
     signer: SigningKey,
     min_severity: AuditSeverity,
@@ -154,10 +154,10 @@ pub struct ScoreLoggerBuilder {
     plaintext_files: Vec<std::fs::File>,
 }
 
-impl ScoreLoggerBuilder {
+impl AuditLoggerBuilder {
     /// Registers an additional key whose signatures this logger accepts when it verifies stored
-    /// entries (on resume and during [`ScoreLogger::compact_and_prune`]): a per-actor key used
-    /// with [`ScoreLogger::log_signed_by`], or a previous authority key after a rotation.
+    /// entries (on resume and during [`AuditLogger::compact_and_prune`]): a per-actor key used
+    /// with [`AuditLogger::log_signed_by`], or a previous authority key after a rotation.
     #[must_use]
     pub fn with_trusted_signer(mut self, verifying_key: VerifyingKey) -> Self {
         self.trusted_signers.push(verifying_key);
@@ -204,7 +204,7 @@ impl ScoreLoggerBuilder {
     }
 
     /// Wraps `sink` in a non-blocking [`AsyncAuditSink`] inline inside the fluent pipeline,
-    /// automatically tracked by [`ScoreLogger::flush`] and [`ScoreLogger::close_and_flush`].
+    /// automatically tracked by [`AuditLogger::flush`] and [`AuditLogger::close_and_flush`].
     #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn write_to_async(
@@ -229,17 +229,17 @@ impl ScoreLoggerBuilder {
     /// This cannot notice that the newest entries were removed: a truncated chain still ends in
     /// a validly signed entry. Detecting truncation requires an anchor kept outside the
     /// database; see [`Self::resume_with_anchor`].
-    pub fn resume_from<H: HotAuditStore>(mut self, store: &H) -> Result<Self, ScoreError> {
+    pub fn resume_from<H: HotAuditStore>(mut self, store: &H) -> Result<Self, LogatoError> {
         let head = verified_stored_head(store, self.log_id, |kid| self.resolve_key(kid))?;
         self.initial_tip = (head.tip.0, head.tip.1, head.tip_timestamp_ms);
         Ok(self)
     }
 
     /// Resumes like [`Self::resume_from`], and additionally requires the stored chain to contain
-    /// the head recorded in `expected` (from [`ScoreLogger::head_anchor`]).
+    /// the head recorded in `expected` (from [`AuditLogger::head_anchor`]).
     ///
-    /// Fails with [`ScoreError::RollbackDetected`] when the stored head is behind the anchor, and
-    /// with [`ScoreError::ChainIntegrityViolation`] when the entry at the anchored sequence
+    /// Fails with [`LogatoError::RollbackDetected`] when the stored head is behind the anchor, and
+    /// with [`LogatoError::ChainIntegrityViolation`] when the entry at the anchored sequence
     /// number has a different hash or is missing. A stored head ahead of the anchor is accepted
     /// when the anchored entry is still part of the chain.
     ///
@@ -250,10 +250,10 @@ impl ScoreLoggerBuilder {
         mut self,
         store: &H,
         expected: ChainAnchor,
-    ) -> Result<Self, ScoreError> {
+    ) -> Result<Self, LogatoError> {
         let head = verified_stored_head(store, self.log_id, |kid| self.resolve_key(kid))?;
         if head.tip.0 < expected.seq {
-            return Err(ScoreError::RollbackDetected {
+            return Err(LogatoError::RollbackDetected {
                 expected_min_seq: expected.seq,
                 observed_seq: head.tip.0,
             });
@@ -266,7 +266,7 @@ impl ScoreLoggerBuilder {
             let found =
                 store.list_entries_range(self.log_id, expected.seq, expected.seq, false, 1)?;
             Some(found.first().map(|e| e.entry_hash).ok_or_else(|| {
-                ScoreError::ChainIntegrityViolation(format!(
+                LogatoError::ChainIntegrityViolation(format!(
                     "anchored entry {} is missing from the stored chain",
                     expected.seq
                 ))
@@ -276,7 +276,7 @@ impl ScoreLoggerBuilder {
             None
         };
         if stored_hash.is_some_and(|h| !same(&h, &expected.hash)) {
-            return Err(ScoreError::ChainIntegrityViolation(format!(
+            return Err(LogatoError::ChainIntegrityViolation(format!(
                 "stored chain differs from the anchor at seq {}",
                 expected.seq
             )));
@@ -322,7 +322,7 @@ impl ScoreLoggerBuilder {
     pub fn with_plaintext_file(
         mut self,
         path: impl AsRef<std::path::Path>,
-    ) -> Result<Self, ScoreError> {
+    ) -> Result<Self, LogatoError> {
         self.plaintext_files
             .push(open_plaintext_file(path.as_ref())?);
         Ok(self)
@@ -331,31 +331,31 @@ impl ScoreLoggerBuilder {
     /// Reads the time from `clock`, in milliseconds since 1970, instead of the system clock.
     ///
     /// Use it for tests, or for an application with its own clock. It is required in a browser,
-    /// which has no system clock that Score can read.
+    /// which has no system clock that Logato can read.
     #[must_use]
     pub fn with_clock(mut self, clock: impl Fn() -> u64 + Send + Sync + 'static) -> Self {
         self.clock = Some(Arc::new(clock));
         self
     }
 
-    /// Builds the [`ScoreLogger`], failing closed if neither encryption nor explicit plaintext
+    /// Builds the [`AuditLogger`], failing closed if neither encryption nor explicit plaintext
     /// opt-in was selected.
-    pub fn build(self) -> Result<ScoreLogger, ScoreError> {
+    pub fn build(self) -> Result<AuditLogger, LogatoError> {
         let encrypt_key = match self.security {
             PayloadSecurity::Encrypted(ek) => Some(ek),
             PayloadSecurity::PlaintextOptIn => None,
             PayloadSecurity::Unconfigured => {
-                return Err(ScoreError::Config(
+                return Err(LogatoError::Config(
                     "configure either encrypted_with(...) or allow_plaintext_opt_in()".to_owned(),
                 ));
             }
         };
         if cfg!(target_arch = "wasm32") && self.clock.is_none() {
-            return Err(ScoreError::Config(
+            return Err(LogatoError::Config(
                 "set a clock with with_clock(...)".to_owned(),
             ));
         }
-        Ok(ScoreLogger {
+        Ok(AuditLogger {
             log_id: self.log_id,
             default_signer: self.signer,
             min_severity: self.min_severity,
@@ -376,7 +376,7 @@ impl ScoreLoggerBuilder {
 }
 
 /// Thread-safe, tamper-evident cryptographic audit logger.
-pub struct ScoreLogger {
+pub struct AuditLogger {
     log_id: LogId,
     default_signer: SigningKey,
     min_severity: AuditSeverity,
@@ -397,7 +397,7 @@ pub struct ScoreLogger {
     pub(crate) plaintext_files: Vec<std::fs::File>,
 }
 
-impl ScoreLogger {
+impl AuditLogger {
     /// Whether this logger has one direct destination accepting informational
     /// events for this scope. Its sink must acknowledge writes synchronously.
     pub fn supports_delivery(&self, log_id: LogId) -> bool {
@@ -410,9 +410,9 @@ impl ScoreLogger {
             && self.min_severity <= AuditSeverity::Info
     }
 
-    /// Starts a fluent [`ScoreLoggerBuilder`] scoped to `(log_id)`.
-    pub fn builder(log_id: LogId, default_signer: SigningKey) -> ScoreLoggerBuilder {
-        ScoreLoggerBuilder {
+    /// Starts a fluent [`AuditLoggerBuilder`] scoped to `(log_id)`.
+    pub fn builder(log_id: LogId, default_signer: SigningKey) -> AuditLoggerBuilder {
+        AuditLoggerBuilder {
             log_id,
             signer: default_signer,
             min_severity: AuditSeverity::Info,
@@ -433,12 +433,12 @@ impl ScoreLogger {
     /// Returns the current chain head as a small serialisable [`ChainAnchor`].
     ///
     /// Persist it outside the audit database and pass it to
-    /// [`ScoreLoggerBuilder::resume_with_anchor`] on the next start to detect tail truncation.
-    pub fn head_anchor(&self) -> Result<ChainAnchor, ScoreError> {
+    /// [`AuditLoggerBuilder::resume_with_anchor`] on the next start to detect tail truncation.
+    pub fn head_anchor(&self) -> Result<ChainAnchor, LogatoError> {
         let tip = self
             .tip
             .lock()
-            .map_err(|_| ScoreError::Storage("logger tip lock poisoned".to_owned()))?;
+            .map_err(|_| LogatoError::Storage("logger tip lock poisoned".to_owned()))?;
         Ok(ChainAnchor {
             seq: tip.0,
             hash: tip.1,
@@ -446,7 +446,7 @@ impl ScoreLogger {
     }
 
     /// The time in milliseconds since 1970, from this logger's clock.
-    pub(crate) fn now(&self) -> Result<u64, ScoreError> {
+    pub(crate) fn now(&self) -> Result<u64, LogatoError> {
         self.clock
             .as_ref()
             .map_or_else(system_clock, |clock| Ok(clock()))
@@ -461,7 +461,7 @@ impl ScoreLogger {
         &self,
         event: &AuditEvent,
         now_ms: u64,
-    ) -> Result<SignedAuditEntry, ScoreError> {
+    ) -> Result<SignedAuditEntry, LogatoError> {
         self.write_event(event, &self.default_signer, now_ms)
     }
 
@@ -484,7 +484,7 @@ impl ScoreLogger {
     /// previous entry's timestamp (for example after it was set back), the entry records the
     /// previous entry's timestamp instead. After resuming from a store whose entries have all
     /// been compacted into cold bundles, the first new entry uses the clock as it is.
-    pub fn log(&self, event: &AuditEvent) -> Result<Option<SignedAuditEntry>, ScoreError> {
+    pub fn log(&self, event: &AuditEvent) -> Result<Option<SignedAuditEntry>, LogatoError> {
         self.log_signed_by(event, &self.default_signer)
     }
 
@@ -497,7 +497,7 @@ impl ScoreLogger {
     }
 
     /// Shorthand that immediately starts a new root [`AuditTrace`] and emits `<name>.started`.
-    pub fn start_trace(&self, name: impl Into<String>) -> Result<AuditTrace<'_>, ScoreError> {
+    pub fn start_trace(&self, name: impl Into<String>) -> Result<AuditTrace<'_>, LogatoError> {
         self.trace(name).start()
     }
 
@@ -523,9 +523,9 @@ impl ScoreLogger {
         AuditTraceBuilder::child_of(self, parent, name)
     }
 
-    /// Flushes all background sinks registered via [`ScoreLoggerBuilder::write_to_async`].
+    /// Flushes all background sinks registered via [`AuditLoggerBuilder::write_to_async`].
     /// Reaches every one, then returns the first error.
-    pub fn flush(&self) -> Result<(), ScoreError> {
+    pub fn flush(&self) -> Result<(), LogatoError> {
         #[cfg(not(target_arch = "wasm32"))]
         return self
             .async_sinks
@@ -537,8 +537,8 @@ impl ScoreLogger {
     }
 
     /// Flushes and cleanly shuts down all background sinks registered via
-    /// [`ScoreLoggerBuilder::write_to_async`]. Reaches every one, then returns the first error.
-    pub fn close_and_flush(&self) -> Result<(), ScoreError> {
+    /// [`AuditLoggerBuilder::write_to_async`]. Reaches every one, then returns the first error.
+    pub fn close_and_flush(&self) -> Result<(), LogatoError> {
         #[cfg(not(target_arch = "wasm32"))]
         return self
             .async_sinks
@@ -552,16 +552,16 @@ impl ScoreLogger {
     /// Logs an [`AuditEvent`] signed with the acting person's own [`SigningKey`], so whoever runs
     /// the logger cannot invent their actions.
     ///
-    /// Register the key with [`ScoreLoggerBuilder::with_trusted_signer`] first. Any other key is
+    /// Register the key with [`AuditLoggerBuilder::with_trusted_signer`] first. Any other key is
     /// refused, because the log could not be verified or reopened afterwards.
     pub fn log_signed_by(
         &self,
         event: &AuditEvent,
         actor_signer: &SigningKey,
-    ) -> Result<Option<SignedAuditEntry>, ScoreError> {
+    ) -> Result<Option<SignedAuditEntry>, LogatoError> {
         let signer = actor_signer.verifying_key();
         if signer != self.verifying_key() && !self.trusted_signers.contains(&signer) {
-            return Err(ScoreError::Config(
+            return Err(LogatoError::Config(
                 "register this signer with with_trusted_signer(...) first".to_owned(),
             ));
         }
@@ -584,7 +584,7 @@ impl ScoreLogger {
         event: &AuditEvent,
         actor_signer: &SigningKey,
         now_ms: u64,
-    ) -> Result<SignedAuditEntry, ScoreError> {
+    ) -> Result<SignedAuditEntry, LogatoError> {
         let filled;
         let event = if self.default_attributes.is_empty() {
             event
@@ -605,7 +605,7 @@ impl ScoreLogger {
         let mut tip_guard = self
             .tip
             .lock()
-            .map_err(|_| ScoreError::Storage("logger tip lock poisoned".to_owned()))?;
+            .map_err(|_| LogatoError::Storage("logger tip lock poisoned".to_owned()))?;
         let next_seq = seq_after(tip_guard.0)?;
         let prev_hash = tip_guard.1;
         // Timestamps never decrease along the chain, so a clock set back cannot place an entry
@@ -624,7 +624,7 @@ impl ScoreLogger {
 
         let mut succeeded_sinks = 0usize;
         let mut failed_sink_indices = Vec::new();
-        let mut first_err: Option<ScoreError> = None;
+        let mut first_err: Option<LogatoError> = None;
         for (sink_idx, sink) in self.sinks.iter().enumerate() {
             match sink.write_entry(&entry) {
                 Ok(()) => succeeded_sinks += 1,
@@ -648,7 +648,7 @@ impl ScoreLogger {
         if let Some(err) = first_err {
             if succeeded_sinks > 0 {
                 let failed_sinks = failed_sink_indices.len();
-                return Err(ScoreError::PartialWrite {
+                return Err(LogatoError::PartialWrite {
                     entry: Box::new(entry),
                     succeeded_sinks,
                     failed_sinks,
@@ -682,12 +682,12 @@ impl ScoreLogger {
     /// signed by this logger's authority key.
     ///
     /// Stored entries, checkpoints, and bundles are accepted when signed by this logger's key or
-    /// a key registered with [`ScoreLoggerBuilder::with_trusted_signer`].
+    /// a key registered with [`AuditLoggerBuilder::with_trusted_signer`].
     pub fn compact_and_prune<H: HotAuditStore, C: ColdBundleStore>(
         &self,
         hot: &H,
         cold: &C,
-    ) -> Result<RetentionReport, ScoreError> {
+    ) -> Result<RetentionReport, LogatoError> {
         self.compact_and_prune_with_keys(hot, cold, |_| None)
     }
 
@@ -698,7 +698,7 @@ impl ScoreLogger {
         hot: &H,
         cold: &C,
         resolve_vk: impl Fn(KeyId) -> Option<VerifyingKey>,
-    ) -> Result<RetentionReport, ScoreError> {
+    ) -> Result<RetentionReport, LogatoError> {
         self.compact_as(self.retention, hot, cold, resolve_vk)
     }
 
@@ -715,7 +715,7 @@ impl ScoreLogger {
         hot: &H,
         cold: &C,
         resolve_vk: impl Fn(KeyId) -> Option<VerifyingKey>,
-    ) -> Result<RetentionReport, ScoreError> {
+    ) -> Result<RetentionReport, LogatoError> {
         let _one_at_a_time = self.pause_compaction();
         execute_retention_with_keys(
             policy,
@@ -743,11 +743,11 @@ mod tests {
     #[test]
     fn a_copy_that_cannot_be_written_never_fails_the_log() -> Result<(), Box<dyn std::error::Error>>
     {
-        let path = std::env::temp_dir().join(format!("score-copy-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("logato-copy-{}", std::process::id()));
         std::fs::write(&path, b"")?;
         let store = Arc::new(MemoryAuditSink::new());
         let log = LogId::named("app");
-        let mut logger = ScoreLogger::builder(log, SigningKey::generate()?)
+        let mut logger = AuditLogger::builder(log, SigningKey::generate()?)
             .encrypted_with(EncryptionKey::generate()?)
             .write_to(store.clone())
             .build()?;

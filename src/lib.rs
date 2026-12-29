@@ -2,13 +2,13 @@
 //!
 #![cfg_attr(
     all(feature = "sqlite", not(target_arch = "wasm32")),
-    doc = "Start with [`Score`]:
+    doc = "Start with [`Logato`]:
 
 ```
-use score::{AuditEvent, Keys, Score};
+use logato::{AuditEvent, Keys, Logato};
 
-# fn main() -> Result<(), score::ScoreError> {
-let log = Score::in_memory(\"my-app\", Keys::generate()?)?;
+# fn main() -> Result<(), logato::LogatoError> {
+let log = Logato::in_memory(\"my-app\", Keys::generate()?)?;
 log.info(\"backup.completed\")?;
 log.record(&AuditEvent::warn(\"login.failed\").with_attr(\"reason\", \"bad password\"))?;
 
@@ -20,7 +20,7 @@ assert_eq!(log.verify()?.tip_seq, 2);
 ```
 "
 )]
-//! [`ScoreLogger`] is the full logger underneath. It writes to several destinations, records
+//! [`AuditLogger`] is the full logger underneath. It writes to several destinations, records
 //! traces and lets other people sign their own entries.
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -33,20 +33,20 @@ mod error;
 mod files;
 mod id;
 mod json;
+#[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
+mod logato;
 mod logger;
 #[cfg(kani)]
 mod proofs;
 mod query;
 mod retention;
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
-mod score;
-#[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 mod settings;
 mod sinks;
 mod trace;
 
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
-pub use score::{Keys, Scope, Score};
+pub use logato::{Keys, Logato, Scope};
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 pub use settings::{ArchiveSettings, Settings, SettingsLimits};
 
@@ -58,9 +58,9 @@ pub use domain::{
     AuditSeverity, ChainAnchor, MAX_EVENT_BYTES, PrunedRangeSummary, SignedAuditEntry, SpanBookend,
     verify_audit_chain, verify_bundle_continuity, verify_no_rollback,
 };
-pub use error::ScoreError;
+pub use error::LogatoError;
 pub use id::{DeviceId, KeyId, LogId, SpanId, TraceId, UserId};
-pub use logger::{ScoreLogger, ScoreLoggerBuilder};
+pub use logger::{AuditLogger, AuditLoggerBuilder};
 pub use query::{AuditQuery, AuditQueryResult, AuditRecord, DEFAULT_MAX_SCANNED_ENTRIES};
 pub use retention::{
     RetentionPolicy, RetentionPolicyBuilder, RetentionReport, VerifiedBundles, execute_retention,

@@ -12,9 +12,9 @@ use crate::domain::{
     AttrValue, AuditChainTip, AuditEvent, AuditSeverity, ChainAnchor, shorthands,
     verify_audit_chain, verify_no_rollback,
 };
-use crate::error::ScoreError;
+use crate::error::LogatoError;
 use crate::id::{DeviceId, LogId, UserId};
-use crate::logger::{ScoreLogger, open_plaintext_file};
+use crate::logger::{AuditLogger, open_plaintext_file};
 use crate::query::AuditQuery;
 use crate::retention::{RetentionPolicy, RetentionReport};
 use crate::settings::{Settings, SettingsLimits};
@@ -34,7 +34,7 @@ pub struct Keys {
 
 impl Keys {
     /// Creates new random keys.
-    pub fn generate() -> Result<Self, ScoreError> {
+    pub fn generate() -> Result<Self, LogatoError> {
         Ok(Self {
             signing: SigningKey::generate()?,
             encryption: EncryptionKey::generate()?,
@@ -73,27 +73,27 @@ impl Keys {
 
 /// A tamper-evident, encrypted log.
 ///
-/// Changing, reordering or removing an earlier entry makes [`Score::verify`] fail. Removing the
-/// newest entries leaves a valid shorter log, so also keep [`Score::anchor`] somewhere else and
-/// open the log with [`Score::open_at`].
+/// Changing, reordering or removing an earlier entry makes [`Logato::verify`] fail. Removing the
+/// newest entries leaves a valid shorter log, so also keep [`Logato::anchor`] somewhere else and
+/// open the log with [`Logato::open_at`].
 ///
 /// Whoever holds the keys can read the log and add false entries. Whoever can read the file sees
 /// each entry's time, severity, number and rough size, but not what happened. Keep the database in a
-/// folder that only its owner can read. `Score` makes the folders it creates private.
+/// folder that only its owner can read. `Logato` makes the folders it creates private.
 ///
-/// Open each log once at a time. Share one `Score` between threads.
-pub struct Score {
+/// Open each log once at a time. Share one `Logato` between threads.
+pub struct Logato {
     log: LogId,
     keys: Keys,
     store: Arc<SqliteAuditSink>,
-    logger: ScoreLogger,
+    logger: AuditLogger,
 }
 
-impl Score {
+impl Logato {
     /// Opens the log called `name` in the database at `path`, creating either if needed.
     ///
     /// Fails if the newest stored entry was not signed with `keys` or was changed.
-    pub fn open(path: impl AsRef<Path>, name: &str, keys: Keys) -> Result<Self, ScoreError> {
+    pub fn open(path: impl AsRef<Path>, name: &str, keys: Keys) -> Result<Self, LogatoError> {
         let store = SqliteAuditSink::open_file(path)?;
         Self::start(store, name, keys, None, AuditSeverity::Debug)
     }
@@ -105,7 +105,7 @@ impl Score {
         name: &str,
         keys: Keys,
         anchor: ChainAnchor,
-    ) -> Result<Self, ScoreError> {
+    ) -> Result<Self, LogatoError> {
         let store = SqliteAuditSink::open_file(path)?;
         Self::start(store, name, keys, Some(anchor), AuditSeverity::Debug)
     }
@@ -113,7 +113,7 @@ impl Score {
     /// Opens the log that `settings` describe, for settings that come from a file.
     ///
     /// Fails if they weaken the log further than `limits` allow. Records them as a
-    /// `score.settings` entry each time, so a later change to the file leaves a trace.
+    /// `logato.settings` entry each time, so a later change to the file leaves a trace.
     ///
     /// Pass the last [`Self::anchor`] whenever there is one. Without it, settings that name
     /// another file or log quietly start an empty one.
@@ -122,7 +122,7 @@ impl Score {
         limits: SettingsLimits,
         keys: Keys,
         anchor: Option<ChainAnchor>,
-    ) -> Result<Self, ScoreError> {
+    ) -> Result<Self, LogatoError> {
         settings.check(limits)?;
         let store = SqliteAuditSink::open_file(&settings.path)?;
         let minimum = settings.minimum_severity;
@@ -132,7 +132,7 @@ impl Score {
     }
 
     /// A log that is gone when dropped, for tests.
-    pub fn in_memory(name: &str, keys: Keys) -> Result<Self, ScoreError> {
+    pub fn in_memory(name: &str, keys: Keys) -> Result<Self, LogatoError> {
         let store = SqliteAuditSink::open_in_memory()?;
         Self::start(store, name, keys, None, AuditSeverity::Debug)
     }
@@ -143,9 +143,9 @@ impl Score {
         keys: Keys,
         anchor: Option<ChainAnchor>,
         minimum: AuditSeverity,
-    ) -> Result<Self, ScoreError> {
+    ) -> Result<Self, LogatoError> {
         let (log, store) = (LogId::named(name), Arc::new(store));
-        let builder = ScoreLogger::builder(log, keys.signing.clone())
+        let builder = AuditLogger::builder(log, keys.signing.clone())
             .minimum_severity(minimum)
             .encrypted_with(keys.encryption.clone())
             .write_to(store.clone());
@@ -182,10 +182,10 @@ impl Score {
     /// development:
     ///
     /// ```no_run
-    /// # use score::{Keys, Score};
-    /// # fn main() -> Result<(), score::ScoreError> {
+    /// # use logato::{Keys, Logato};
+    /// # fn main() -> Result<(), logato::LogatoError> {
     /// # let keys = Keys::generate()?;
-    /// let mut log = Score::open("data/audit.db", "my-app", keys)?;
+    /// let mut log = Logato::open("data/audit.db", "my-app", keys)?;
     /// if cfg!(debug_assertions) {
     ///     log = log.with_plaintext_file("data/audit.dev.jsonl")?;
     /// }
@@ -199,14 +199,14 @@ impl Score {
     ///
     /// A new file is private to the current user. An existing one is continued, and must already
     /// be such a copy. On Windows it keeps its permissions.
-    pub fn with_plaintext_file(mut self, path: impl AsRef<Path>) -> Result<Self, ScoreError> {
+    pub fn with_plaintext_file(mut self, path: impl AsRef<Path>) -> Result<Self, LogatoError> {
         let file = open_plaintext_file(path.as_ref())?;
         self.logger.plaintext_files.push(file);
         Ok(self)
     }
 
     /// Records `event` now. When this returns, the entry is in the database.
-    pub fn record(&self, event: &AuditEvent) -> Result<(), ScoreError> {
+    pub fn record(&self, event: &AuditEvent) -> Result<(), LogatoError> {
         self.logger.log(event).map(drop)
     }
 
@@ -214,7 +214,7 @@ impl Score {
 
     /// Starts recording one job, writing `<name>.started`. End it with
     /// [`AuditTrace::finish`] or [`AuditTrace::fail`].
-    pub fn start_trace(&self, name: impl Into<String>) -> Result<AuditTrace<'_>, ScoreError> {
+    pub fn start_trace(&self, name: impl Into<String>) -> Result<AuditTrace<'_>, LogatoError> {
         self.logger.start_trace(name)
     }
 
@@ -241,7 +241,7 @@ impl Score {
     ///
     /// Archived entries are not checked here. [`Self::compact`] checks the archive and reports
     /// what it finds.
-    pub fn verify(&self) -> Result<AuditChainTip, ScoreError> {
+    pub fn verify(&self) -> Result<AuditChainTip, LogatoError> {
         let _steady = self.logger.pause_compaction();
         let head = self.anchor()?;
         let own = self.keys.verifying_key();
@@ -253,7 +253,7 @@ impl Score {
         if entries.iter().any(|e| e.log_id != self.log)
             || checkpoint.is_some_and(|cp| cp.log_id != self.log)
         {
-            return Err(ScoreError::ChainIntegrityViolation(
+            return Err(LogatoError::ChainIntegrityViolation(
                 "the database holds an entry of another log".to_owned(),
             ));
         }
@@ -263,7 +263,7 @@ impl Score {
 
     /// The newest entry's number and hash. Keep it away from the database to notice if the
     /// newest entries are removed. See [`Self::open_at`].
-    pub fn anchor(&self) -> Result<ChainAnchor, ScoreError> {
+    pub fn anchor(&self) -> Result<ChainAnchor, LogatoError> {
         self.logger.head_anchor()
     }
 
@@ -277,7 +277,7 @@ impl Score {
         &self,
         folder: impl AsRef<Path>,
         policy: RetentionPolicy,
-    ) -> Result<RetentionReport, ScoreError> {
+    ) -> Result<RetentionReport, LogatoError> {
         self.logger.compact_as(
             policy,
             &*self.store,
@@ -287,19 +287,19 @@ impl Score {
     }
 
     /// The full logger, for traces with details and entries signed by someone else.
-    pub const fn logger(&self) -> &ScoreLogger {
+    pub const fn logger(&self) -> &AuditLogger {
         &self.logger
     }
 }
 
-/// A [`Score`] that adds the same details to every event recorded through it, such as the
+/// A [`Logato`] that adds the same details to every event recorded through it, such as the
 /// request or customer it belongs to.
 ///
 /// An event's own actor and attributes win over the scope's.
 #[derive(Clone, Debug)]
 #[must_use = "a scope records nothing by itself"]
 pub struct Scope<'a> {
-    log: &'a Score,
+    log: &'a Logato,
     actor_user: Option<UserId>,
     actor_device: Option<DeviceId>,
     attributes: BTreeMap<String, AttrValue>,
@@ -324,8 +324,8 @@ impl Scope<'_> {
         self
     }
 
-    /// Records `event` with this scope's details. See [`Score::record`].
-    pub fn record(&self, event: &AuditEvent) -> Result<(), ScoreError> {
+    /// Records `event` with this scope's details. See [`Logato::record`].
+    pub fn record(&self, event: &AuditEvent) -> Result<(), LogatoError> {
         let mut event = event.clone();
         event.actor_user = event.actor_user.or(self.actor_user);
         event.actor_device = event.actor_device.or(self.actor_device);
@@ -336,9 +336,9 @@ impl Scope<'_> {
     shorthands!(record -> ());
 }
 
-impl fmt::Debug for Score {
+impl fmt::Debug for Logato {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Score")
+        f.debug_struct("Logato")
             .field("log", &self.log)
             .finish_non_exhaustive()
     }

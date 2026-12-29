@@ -107,7 +107,7 @@ fn sibling_temp_path(target: &Path, attempt: u32) -> PathBuf {
         .map_or(0, |d| d.subsec_nanos());
     // Do not repeat a potentially long bundle name in the temporary component.
     // Keep the sibling distinct even if the caller uses this naming scheme.
-    let mut tmp = parent.join(format!(".score-tmp-{pid}-{seq}-{nanos}-{attempt}"));
+    let mut tmp = parent.join(format!(".logato-tmp-{pid}-{seq}-{nanos}-{attempt}"));
     if tmp == target {
         tmp.set_extension("tmp");
     }
@@ -804,7 +804,7 @@ mod tests {
 
     #[test]
     fn long_destination_keeps_a_short_sibling_name() -> io::Result<()> {
-        let dir = std::env::temp_dir().join(format!("score-path-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("logato-path-{}", std::process::id()));
         let path = dir.join("x".repeat(110));
         let tmp = sibling_temp_path(&path, 0);
         assert_eq!(path.parent(), tmp.parent());
@@ -819,7 +819,7 @@ mod tests {
     #[test]
     fn a_readable_log_is_private_and_never_opens_another_file() -> io::Result<()> {
         use std::io::Write;
-        let dir = std::env::temp_dir().join(format!("score-readable-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("logato-readable-{}", std::process::id()));
         let path = dir.join("new/log.jsonl");
         for line in [&br#"{"@t":"1"}"#[..], br#"{"@t":"2"}"#] {
             open_plaintext_log(&path)?.write_all(line)?;
@@ -853,7 +853,7 @@ mod tests {
     #[test]
     fn write_owner_only_file_creates_and_enforces_strict_owner_permissions() -> io::Result<()> {
         let path =
-            std::env::temp_dir().join(format!("score_owner_only_{}.bin", std::process::id()));
+            std::env::temp_dir().join(format!("logato_owner_only_{}.bin", std::process::id()));
         let _ = std::fs::remove_file(&path);
 
         {
@@ -934,7 +934,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn new_folders_and_what_others_create_in_them_are_private() -> io::Result<()> {
-        let root = std::env::temp_dir().join(format!("score_private_{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("logato_private_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let inner = root.join("a").join("b");
         write_owner_only_file(&inner.join("secret.bin"), b"secret")?;
@@ -972,7 +972,7 @@ mod tests {
     #[test]
     fn write_owner_only_file_creates_missing_parents_with_0700() -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("score_parents_{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("logato_parents_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let path = root.join("a").join("b").join("secret.bin");
 

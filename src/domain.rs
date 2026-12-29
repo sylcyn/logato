@@ -7,18 +7,18 @@ use zeroize::Zeroizing;
 
 use crate::codec::{Malformed, Tag, WireDecoder, WireEncoder};
 use crate::crypto::{EncryptionKey, SigningKey, VerifyingKey, hash, same};
-use crate::error::ScoreError;
+use crate::error::LogatoError;
 use crate::id::{DeviceId, KeyId, LogId, SpanId, TraceId, UserId};
 use crate::trace::TraceContext;
 
-const ENTRY_HASH_DOMAIN: &[u8] = b"score.v1.entry-hash\0";
-const CHECKPOINT_DOMAIN: &[u8] = b"score.v1.checkpoint\0";
-const BUNDLE_DOMAIN: &[u8] = b"score.v1.bundle\0";
-const PRUNED_DOMAIN: &[u8] = b"score.v1.pruned-range\0";
-const ENTRY_MAGIC: &[u8; 4] = b"SCOR";
+const ENTRY_HASH_DOMAIN: &[u8] = b"logato.v1.entry-hash\0";
+const CHECKPOINT_DOMAIN: &[u8] = b"logato.v1.checkpoint\0";
+const BUNDLE_DOMAIN: &[u8] = b"logato.v1.bundle\0";
+const PRUNED_DOMAIN: &[u8] = b"logato.v1.pruned-range\0";
+const ENTRY_MAGIC: &[u8; 4] = b"LGTO";
 const ENTRY_VERSION: u8 = 1;
 const EVENT_VERSION: u8 = 1;
-const BUNDLE_MAGIC: &[u8; 4] = b"SCBD";
+const BUNDLE_MAGIC: &[u8; 4] = b"LGBD";
 const BUNDLE_VERSION: u8 = 1;
 
 /// Largest encoded [`AuditEvent`] that can be logged, in bytes.
@@ -143,7 +143,7 @@ impl AttrValue {
         }
     }
 
-    fn write(&self, enc: &mut WireEncoder) -> Result<(), ScoreError> {
+    fn write(&self, enc: &mut WireEncoder) -> Result<(), LogatoError> {
         match self {
             Self::Text(text) => enc.write_str(text)?,
             Self::Integer(number) => enc.write_i128(*number),
@@ -152,7 +152,7 @@ impl AttrValue {
         Ok(())
     }
 
-    fn read(dec: &mut WireDecoder<'_>) -> Result<Self, ScoreError> {
+    fn read(dec: &mut WireDecoder<'_>) -> Result<Self, LogatoError> {
         Ok(if dec.next_is(Tag::I128) {
             Self::Integer(dec.read_i128()?)
         } else if dec.next_is(Tag::Bool) {
@@ -205,27 +205,27 @@ attr_from! {
 macro_rules! shorthands {
     ($log:ident -> $out:ty) => {
         /// Logs a `Debug` action by name.
-        pub fn debug(&self, action: impl Into<String>) -> Result<$out, ScoreError> {
+        pub fn debug(&self, action: impl Into<String>) -> Result<$out, LogatoError> {
             self.$log(&AuditEvent::debug(action))
         }
 
         /// Logs an ordinary action by name, such as `"backup.completed"`.
-        pub fn info(&self, action: impl Into<String>) -> Result<$out, ScoreError> {
+        pub fn info(&self, action: impl Into<String>) -> Result<$out, LogatoError> {
             self.$log(&AuditEvent::info(action))
         }
 
         /// Logs an important but expected action by name, such as `"billing.invoice.exported"`.
-        pub fn notice(&self, action: impl Into<String>) -> Result<$out, ScoreError> {
+        pub fn notice(&self, action: impl Into<String>) -> Result<$out, LogatoError> {
             self.$log(&AuditEvent::notice(action))
         }
 
         /// Logs a suspicious or sensitive action by name, such as `"login.failed"`.
-        pub fn warn(&self, action: impl Into<String>) -> Result<$out, ScoreError> {
+        pub fn warn(&self, action: impl Into<String>) -> Result<$out, LogatoError> {
             self.$log(&AuditEvent::warn(action))
         }
 
         /// Logs an action that needs attention at once by name, such as `"keys.exported"`.
-        pub fn critical(&self, action: impl Into<String>) -> Result<$out, ScoreError> {
+        pub fn critical(&self, action: impl Into<String>) -> Result<$out, LogatoError> {
             self.$log(&AuditEvent::critical(action))
         }
     };
@@ -383,20 +383,20 @@ impl AuditEvent {
     }
 
     /// Trace fields must be complete and must not hold empty identifiers.
-    fn check_trace(&self) -> Result<(), ScoreError> {
+    fn check_trace(&self) -> Result<(), LogatoError> {
         let orphan = self.trace_id.is_none()
             && (self.span_id.is_some() || self.parent_span_id.is_some() || self.bookend.is_some());
         let empty = self.trace_id.is_some_and(|t| t.is_nil())
             || self.span_id.is_some_and(|s| s.is_nil())
             || self.parent_span_id.is_some_and(|p| p.is_nil());
         if orphan || empty || (self.bookend.is_some() && self.span_id.is_none()) {
-            return Err(ScoreError::InvalidEncoding);
+            return Err(LogatoError::InvalidEncoding);
         }
         Ok(())
     }
 
     /// Encodes this event into canonical binary bytes.
-    pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, ScoreError> {
+    pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, LogatoError> {
         self.check_trace()?;
         let mut enc = WireEncoder::new();
         enc.write_u8(EVENT_VERSION);
@@ -407,7 +407,7 @@ impl AuditEvent {
         write_opt_str(&mut enc, self.target_kind.as_deref())?;
         write_opt_str(&mut enc, self.target_id.as_deref())?;
         let count =
-            u32::try_from(self.attributes.len()).map_err(|_| ScoreError::InvalidEncoding)?;
+            u32::try_from(self.attributes.len()).map_err(|_| LogatoError::InvalidEncoding)?;
         enc.write_array_header(count);
         for (k, v) in &self.attributes {
             enc.write_str(k)?;
@@ -422,10 +422,10 @@ impl AuditEvent {
     }
 
     /// Decodes a canonical binary [`AuditEvent`].
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, ScoreError> {
+    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, LogatoError> {
         let mut dec = WireDecoder::new(bytes);
         if dec.read_u8()? != EVENT_VERSION {
-            return Err(ScoreError::InvalidEncoding);
+            return Err(LogatoError::InvalidEncoding);
         }
         let severity = AuditSeverity::from_u8(dec.read_u8()?)?;
         let action = dec.read_str()?.to_owned();
@@ -437,12 +437,12 @@ impl AuditEvent {
         let mut attributes = BTreeMap::new();
         for _ in 0..count {
             let k = dec.read_str()?.to_owned();
-            // Ascending keys only: any other order, or a repeated key, was not written by Score.
+            // Ascending keys only: any other order, or a repeated key, was not written by Logato.
             if attributes
                 .last_key_value()
                 .is_some_and(|(last, _)| *last >= k)
             {
-                return Err(ScoreError::InvalidEncoding);
+                return Err(LogatoError::InvalidEncoding);
             }
             attributes.insert(k, AttrValue::read(&mut dec)?);
         }
@@ -509,10 +509,10 @@ impl SignedAuditEntry {
         event: &AuditEvent,
         encrypt_key: Option<&EncryptionKey>,
         signer: &SigningKey,
-    ) -> Result<Self, ScoreError> {
+    ) -> Result<Self, LogatoError> {
         let raw_event = Zeroizing::new(event.to_canonical_bytes()?);
         if raw_event.len() > MAX_EVENT_BYTES {
-            return Err(ScoreError::Config(format!(
+            return Err(LogatoError::Config(format!(
                 "the event is larger than {MAX_EVENT_BYTES} bytes"
             )));
         }
@@ -552,9 +552,9 @@ impl SignedAuditEntry {
     }
 
     /// Verifies this entry's `BLAKE3` hash and `Ed25519` signature against `verifying_key`.
-    pub fn verify(&self, verifying_key: &VerifyingKey) -> Result<(), ScoreError> {
+    pub fn verify(&self, verifying_key: &VerifyingKey) -> Result<(), LogatoError> {
         if verifying_key.key_id() != self.signer_key_id {
-            return Err(ScoreError::ChainIntegrityViolation(format!(
+            return Err(LogatoError::ChainIntegrityViolation(format!(
                 "entry {} signer key_id mismatch",
                 self.seq
             )));
@@ -570,7 +570,7 @@ impl SignedAuditEntry {
             &self.payload_bytes,
         )?);
         if !same(&expected_hash, &self.entry_hash) {
-            return Err(ScoreError::ChainIntegrityViolation(format!(
+            return Err(LogatoError::ChainIntegrityViolation(format!(
                 "entry {} hash mismatch",
                 self.seq
             )));
@@ -578,7 +578,10 @@ impl SignedAuditEntry {
         verifying_key
             .verify(&self.entry_hash, &self.signature)
             .map_err(|_| {
-                ScoreError::ChainIntegrityViolation(format!("entry {} invalid signature", self.seq))
+                LogatoError::ChainIntegrityViolation(format!(
+                    "entry {} invalid signature",
+                    self.seq
+                ))
             })
     }
 
@@ -587,11 +590,11 @@ impl SignedAuditEntry {
     pub fn open_event(
         &self,
         decrypt_key: Option<&EncryptionKey>,
-    ) -> Result<AuditEvent, ScoreError> {
+    ) -> Result<AuditEvent, LogatoError> {
         let event = match self.payload_mode {
             AuditPayloadMode::Encrypted => {
                 let ek = decrypt_key.ok_or_else(|| {
-                    ScoreError::Config(
+                    LogatoError::Config(
                         "decrypt_key required to open encrypted audit entry".to_owned(),
                     )
                 })?;
@@ -607,7 +610,7 @@ impl SignedAuditEntry {
         };
         // The severity outside the encryption is the one that searches and displays filter by.
         if event.severity != self.severity {
-            return Err(ScoreError::ChainIntegrityViolation(format!(
+            return Err(LogatoError::ChainIntegrityViolation(format!(
                 "entry {} shows another severity than its event",
                 self.seq
             )));
@@ -616,7 +619,7 @@ impl SignedAuditEntry {
     }
 
     /// Encodes this entry into canonical binary bytes.
-    pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, ScoreError> {
+    pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, LogatoError> {
         let mut enc = WireEncoder::new();
         enc.write_bytes(ENTRY_MAGIC)?;
         enc.write_u8(ENTRY_VERSION);
@@ -634,10 +637,10 @@ impl SignedAuditEntry {
     }
 
     /// Decodes a canonical binary [`SignedAuditEntry`].
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, ScoreError> {
+    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, LogatoError> {
         let mut dec = WireDecoder::new(bytes);
         if dec.read_bytes()? != ENTRY_MAGIC || dec.read_u8()? != ENTRY_VERSION {
-            return Err(ScoreError::InvalidEncoding);
+            return Err(LogatoError::InvalidEncoding);
         }
         let seq = dec.read_u64()?;
         let log_id = LogId::from_bytes(read_array(&mut dec)?);
@@ -694,7 +697,7 @@ impl AuditCheckpoint {
         created_at_ms: u64,
         bundle_hash: Option<[u8; 32]>,
         signer: &SigningKey,
-    ) -> Result<Self, ScoreError> {
+    ) -> Result<Self, LogatoError> {
         let signer_key_id = signer.verifying_key().key_id();
         let digest = hash(&checkpoint_message(
             log_id,
@@ -717,9 +720,9 @@ impl AuditCheckpoint {
     }
 
     /// Verifies this checkpoint's `Ed25519` signature.
-    pub fn verify(&self, vk: &VerifyingKey) -> Result<(), ScoreError> {
+    pub fn verify(&self, vk: &VerifyingKey) -> Result<(), LogatoError> {
         if vk.key_id() != self.signer_key_id {
-            return Err(ScoreError::ChainIntegrityViolation(
+            return Err(LogatoError::ChainIntegrityViolation(
                 "checkpoint signer key_id mismatch".to_owned(),
             ));
         }
@@ -732,7 +735,7 @@ impl AuditCheckpoint {
             self.signer_key_id,
         )?);
         vk.verify(&digest, &self.signature).map_err(|_| {
-            ScoreError::ChainIntegrityViolation("checkpoint signature invalid".to_owned())
+            LogatoError::ChainIntegrityViolation("checkpoint signature invalid".to_owned())
         })
     }
 }
@@ -773,7 +776,7 @@ impl PrunedRangeSummary {
         bundle: &AuditBundle,
         pruned_at_ms: u64,
         signer: &SigningKey,
-    ) -> Result<Self, ScoreError> {
+    ) -> Result<Self, LogatoError> {
         let vk = signer.verifying_key();
         Self::from_bundle_with(bundle, pruned_at_ms, signer, |kid| {
             (kid == vk.key_id()).then_some(vk)
@@ -787,7 +790,7 @@ impl PrunedRangeSummary {
         pruned_at_ms: u64,
         signer: &SigningKey,
         resolve_vk: impl Fn(KeyId) -> Option<VerifyingKey>,
-    ) -> Result<Self, ScoreError> {
+    ) -> Result<Self, LogatoError> {
         bundle.verify_with(resolve_vk)?;
         let signer_key_id = signer.verifying_key().key_id();
         let entry_count = bundle.entries.len() as u64;
@@ -818,9 +821,9 @@ impl PrunedRangeSummary {
     }
 
     /// Verifies the signed retention attestation.
-    pub fn verify(&self, vk: &VerifyingKey) -> Result<(), ScoreError> {
+    pub fn verify(&self, vk: &VerifyingKey) -> Result<(), LogatoError> {
         if vk.key_id() != self.signer_key_id {
-            return Err(ScoreError::ChainIntegrityViolation(
+            return Err(LogatoError::ChainIntegrityViolation(
                 "pruned summary key_id mismatch".to_owned(),
             ));
         }
@@ -836,7 +839,7 @@ impl PrunedRangeSummary {
             self.signer_key_id,
         )?);
         vk.verify(&digest, &self.signature).map_err(|_| {
-            ScoreError::ChainIntegrityViolation("pruned summary signature invalid".to_owned())
+            LogatoError::ChainIntegrityViolation("pruned summary signature invalid".to_owned())
         })
     }
 }
@@ -873,13 +876,13 @@ impl AuditBundle {
     pub fn seal_window(
         entries: Vec<SignedAuditEntry>,
         signer: &SigningKey,
-    ) -> Result<Self, ScoreError> {
+    ) -> Result<Self, LogatoError> {
         let first = entries
             .first()
-            .ok_or_else(|| ScoreError::Config("cannot create empty audit bundle".to_owned()))?;
+            .ok_or_else(|| LogatoError::Config("cannot create empty audit bundle".to_owned()))?;
         let last = entries
             .last()
-            .ok_or_else(|| ScoreError::Config("cannot create empty audit bundle".to_owned()))?;
+            .ok_or_else(|| LogatoError::Config("cannot create empty audit bundle".to_owned()))?;
 
         let log_id = first.log_id;
         let from_seq = first.seq;
@@ -936,7 +939,7 @@ impl AuditBundle {
     }
 
     /// Serializes this cold bundle into canonical binary bytes for archival storage.
-    pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, ScoreError> {
+    pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, LogatoError> {
         let mut enc = WireEncoder::new();
         enc.write_bytes(BUNDLE_MAGIC)?;
         enc.write_u8(BUNDLE_VERSION);
@@ -947,7 +950,7 @@ impl AuditBundle {
         enc.write_u64(self.last_timestamp_ms);
         enc.write_bytes(&self.prev_hash)?;
         enc.write_bytes(&self.end_hash)?;
-        let count = u32::try_from(self.entries.len()).map_err(|_| ScoreError::InvalidEncoding)?;
+        let count = u32::try_from(self.entries.len()).map_err(|_| LogatoError::InvalidEncoding)?;
         enc.write_array_header(count);
         for e in &self.entries {
             enc.write_bytes(&e.to_canonical_bytes()?)?;
@@ -959,10 +962,10 @@ impl AuditBundle {
     }
 
     /// Decodes a canonical binary [`AuditBundle`].
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, ScoreError> {
+    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, LogatoError> {
         let mut dec = WireDecoder::new(bytes);
         if dec.read_bytes()? != BUNDLE_MAGIC || dec.read_u8()? != BUNDLE_VERSION {
-            return Err(ScoreError::InvalidEncoding);
+            return Err(LogatoError::InvalidEncoding);
         }
         let log_id = LogId::from_bytes(read_array(&mut dec)?);
         let from_seq = dec.read_u64()?;
@@ -999,9 +1002,9 @@ impl AuditBundle {
 
     /// Verifies this cold bundle against a single key that signed both the bundle and every
     /// contained entry. Use [`Self::verify_with`] when entries were signed by other keys.
-    pub fn verify(&self, vk: &VerifyingKey) -> Result<(), ScoreError> {
+    pub fn verify(&self, vk: &VerifyingKey) -> Result<(), LogatoError> {
         if vk.key_id() != self.signer_key_id {
-            return Err(ScoreError::ChainIntegrityViolation(
+            return Err(LogatoError::ChainIntegrityViolation(
                 "audit bundle signer key_id mismatch".to_owned(),
             ));
         }
@@ -1014,15 +1017,15 @@ impl AuditBundle {
     pub fn verify_with(
         &self,
         resolve_vk: impl Fn(KeyId) -> Option<VerifyingKey>,
-    ) -> Result<(), ScoreError> {
+    ) -> Result<(), LogatoError> {
         let bundle_vk = resolve_vk(self.signer_key_id).ok_or_else(|| {
-            ScoreError::ChainIntegrityViolation("unknown audit bundle signing key".to_owned())
+            LogatoError::ChainIntegrityViolation("unknown audit bundle signing key".to_owned())
         })?;
         let first = self.entries.first().ok_or_else(|| {
-            ScoreError::ChainIntegrityViolation("audit bundle has no entries".to_owned())
+            LogatoError::ChainIntegrityViolation("audit bundle has no entries".to_owned())
         })?;
         let last = self.entries.last().ok_or_else(|| {
-            ScoreError::ChainIntegrityViolation("audit bundle has no entries".to_owned())
+            LogatoError::ChainIntegrityViolation("audit bundle has no entries".to_owned())
         })?;
         if first.log_id != self.log_id
             || first.seq != self.from_seq
@@ -1032,7 +1035,7 @@ impl AuditBundle {
             || first.timestamp_ms != self.first_timestamp_ms
             || last.timestamp_ms != self.last_timestamp_ms
         {
-            return Err(ScoreError::ChainIntegrityViolation(
+            return Err(LogatoError::ChainIntegrityViolation(
                 "audit bundle header does not match contained entries".to_owned(),
             ));
         }
@@ -1043,12 +1046,12 @@ impl AuditBundle {
                 || entry.seq != expected_seq
                 || entry.prev_hash != expected_prev
             {
-                return Err(ScoreError::ChainIntegrityViolation(
+                return Err(LogatoError::ChainIntegrityViolation(
                     "audit bundle internal chain broken".to_owned(),
                 ));
             }
             let vk = resolve_vk(entry.signer_key_id).ok_or_else(|| {
-                ScoreError::ChainIntegrityViolation(format!(
+                LogatoError::ChainIntegrityViolation(format!(
                     "unknown signer key for entry {}",
                     entry.seq
                 ))
@@ -1058,27 +1061,27 @@ impl AuditBundle {
             expected_prev = entry.entry_hash;
         }
         if !same(&hash(&self.message()?), &self.bundle_hash) {
-            return Err(ScoreError::ChainIntegrityViolation(
+            return Err(LogatoError::ChainIntegrityViolation(
                 "audit bundle digest mismatch".to_owned(),
             ));
         }
         bundle_vk
             .verify(&self.bundle_hash, &self.signature)
             .map_err(|_| {
-                ScoreError::ChainIntegrityViolation("audit bundle signature invalid".to_owned())
+                LogatoError::ChainIntegrityViolation("audit bundle signature invalid".to_owned())
             })
     }
 }
 
 /// The sequence number that follows `seq`. No entry may use the last possible number.
-pub(crate) fn seq_after(seq: u64) -> Result<u64, ScoreError> {
+pub(crate) fn seq_after(seq: u64) -> Result<u64, LogatoError> {
     seq.checked_add(1).ok_or_else(|| {
-        ScoreError::ChainIntegrityViolation("the sequence number is out of range".to_owned())
+        LogatoError::ChainIntegrityViolation("the sequence number is out of range".to_owned())
     })
 }
 
-fn foreign_record() -> ScoreError {
-    ScoreError::ChainIntegrityViolation("a record belongs to another log".to_owned())
+fn foreign_record() -> LogatoError {
+    LogatoError::ChainIntegrityViolation("a record belongs to another log".to_owned())
 }
 
 /// Checks that every removed range is signed and belongs to `log`.
@@ -1086,13 +1089,13 @@ fn verify_pruned(
     ranges: &[PrunedRangeSummary],
     log: Option<LogId>,
     resolve_vk: impl Fn(KeyId) -> Option<VerifyingKey>,
-) -> Result<(), ScoreError> {
+) -> Result<(), LogatoError> {
     for summary in ranges {
         if log.is_some_and(|log| log != summary.log_id) {
             return Err(foreign_record());
         }
         let vk = resolve_vk(summary.signer_key_id).ok_or_else(|| {
-            ScoreError::ChainIntegrityViolation("unknown pruned summary signing key".to_owned())
+            LogatoError::ChainIntegrityViolation("unknown pruned summary signing key".to_owned())
         })?;
         summary.verify(&vk)?;
     }
@@ -1106,7 +1109,7 @@ pub(crate) fn bridge_pruned(
     expected_prev: &mut [u8; 32],
     target_seq: u64,
     pruned_ranges: &[PrunedRangeSummary],
-) -> Result<(), ScoreError> {
+) -> Result<(), LogatoError> {
     while *expected_seq < target_seq {
         let Some(bridge) = pruned_ranges.iter().find(|p| {
             p.from_seq == *expected_seq
@@ -1135,7 +1138,7 @@ pub fn verify_bundle_continuity(
     pruned_ranges: &[PrunedRangeSummary],
     tail: Option<&AuditCheckpoint>,
     resolve_vk: impl Fn(KeyId) -> Option<VerifyingKey>,
-) -> Result<(), ScoreError> {
+) -> Result<(), LogatoError> {
     let Some(first) = bundles.first() else {
         return Ok(());
     };
@@ -1155,7 +1158,7 @@ pub fn verify_bundle_continuity(
             pruned_ranges,
         )?;
         if bundle.from_seq != expected_seq || !same(&bundle.prev_hash, &expected_prev) {
-            return Err(ScoreError::ChainIntegrityViolation(format!(
+            return Err(LogatoError::ChainIntegrityViolation(format!(
                 "cold bundle chain broken at seq {expected_seq} (next bundle starts at {})",
                 bundle.from_seq
             )));
@@ -1165,7 +1168,7 @@ pub fn verify_bundle_continuity(
     }
     if let Some(cp) = tail {
         let vk = resolve_vk(cp.signer_key_id).ok_or_else(|| {
-            ScoreError::ChainIntegrityViolation("unknown checkpoint signing key".to_owned())
+            LogatoError::ChainIntegrityViolation("unknown checkpoint signing key".to_owned())
         })?;
         cp.verify(&vk)?;
         let after_checkpoint = seq_after(cp.end_seq)?;
@@ -1176,7 +1179,7 @@ pub fn verify_bundle_continuity(
             pruned_ranges,
         )?;
         if expected_seq != after_checkpoint || !same(&expected_prev, &cp.end_hash) {
-            return Err(ScoreError::ChainIntegrityViolation(format!(
+            return Err(LogatoError::ChainIntegrityViolation(format!(
                 "cold bundle chain does not end at checkpoint seq {} (ends before seq {expected_seq})",
                 cp.end_seq
             )));
@@ -1189,8 +1192,8 @@ pub fn verify_bundle_continuity(
 ///
 /// A database alone cannot prove that its newest rows were not removed: a truncated chain is
 /// still a valid, shorter chain. To detect tail truncation an application must keep the latest
-/// anchor (see [`crate::ScoreLogger::head_anchor`]) somewhere outside the audit database and
-/// present it on restart through [`crate::ScoreLoggerBuilder::resume_with_anchor`].
+/// anchor (see [`crate::AuditLogger::head_anchor`]) somewhere outside the audit database and
+/// present it on restart through [`crate::AuditLoggerBuilder::resume_with_anchor`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ChainAnchor {
     /// Sequence number of the chain head (`0` for an empty chain).
@@ -1213,13 +1216,13 @@ impl ChainAnchor {
     }
 
     /// Decodes an anchor previously produced by [`Self::to_bytes`].
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ScoreError> {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, LogatoError> {
         let (seq, hash) = bytes
             .split_first_chunk::<8>()
-            .ok_or(ScoreError::InvalidEncoding)?;
+            .ok_or(LogatoError::InvalidEncoding)?;
         Ok(Self {
             seq: u64::from_be_bytes(*seq),
-            hash: hash.try_into().map_err(|_| ScoreError::InvalidEncoding)?,
+            hash: hash.try_into().map_err(|_| LogatoError::InvalidEncoding)?,
         })
     }
 }
@@ -1242,10 +1245,10 @@ pub fn verify_audit_chain(
     anchor: Option<&AuditCheckpoint>,
     pruned_ranges: &[PrunedRangeSummary],
     resolve_vk: impl Fn(KeyId) -> Option<VerifyingKey>,
-) -> Result<AuditChainTip, ScoreError> {
+) -> Result<AuditChainTip, LogatoError> {
     let (mut expected_seq, mut expected_prev_hash) = if let Some(cp) = anchor {
         let cp_vk = resolve_vk(cp.signer_key_id).ok_or_else(|| {
-            ScoreError::ChainIntegrityViolation("unknown checkpoint signing key".to_owned())
+            LogatoError::ChainIntegrityViolation("unknown checkpoint signing key".to_owned())
         })?;
         cp.verify(&cp_vk)?;
         (seq_after(cp.end_seq)?, cp.end_hash)
@@ -1260,7 +1263,7 @@ pub fn verify_audit_chain(
 
     for entry in entries {
         if log != Some(entry.log_id) {
-            return Err(ScoreError::ChainIntegrityViolation(format!(
+            return Err(LogatoError::ChainIntegrityViolation(format!(
                 "entry {} belongs to another log",
                 entry.seq
             )));
@@ -1273,25 +1276,25 @@ pub fn verify_audit_chain(
             pruned_ranges,
         )?;
         if entry.seq > expected_seq {
-            return Err(ScoreError::ChainIntegrityViolation(format!(
+            return Err(LogatoError::ChainIntegrityViolation(format!(
                 "missing audit entry at seq {expected_seq} (found {})",
                 entry.seq
             )));
         }
         if entry.seq != expected_seq {
-            return Err(ScoreError::ChainIntegrityViolation(format!(
+            return Err(LogatoError::ChainIntegrityViolation(format!(
                 "expected seq {expected_seq}, got {}",
                 entry.seq
             )));
         }
         if !same(&entry.prev_hash, &expected_prev_hash) {
-            return Err(ScoreError::ChainIntegrityViolation(format!(
+            return Err(LogatoError::ChainIntegrityViolation(format!(
                 "broken prev_hash link at seq {}",
                 entry.seq
             )));
         }
         let vk = resolve_vk(entry.signer_key_id).ok_or_else(|| {
-            ScoreError::ChainIntegrityViolation(format!(
+            LogatoError::ChainIntegrityViolation(format!(
                 "unknown signer key for entry {}",
                 entry.seq
             ))
@@ -1313,29 +1316,29 @@ pub fn verify_audit_chain(
 /// to catch server tail-truncation or history forks immediately.
 ///
 /// A fork is found only if `entries` still holds `last_seen_seq` or it is the tip. If that entry was
-/// archived, this returns `Ok`. [`crate::ScoreLoggerBuilder::resume_with_anchor`] also compares
+/// archived, this returns `Ok`. [`crate::AuditLoggerBuilder::resume_with_anchor`] also compares
 /// with the checkpoint.
 pub fn verify_no_rollback(
     last_seen_seq: u64,
     last_seen_hash: [u8; 32],
     entries: &[SignedAuditEntry],
     current_tip: AuditChainTip,
-) -> Result<(), ScoreError> {
+) -> Result<(), LogatoError> {
     if current_tip.tip_seq < last_seen_seq {
-        return Err(ScoreError::RollbackDetected {
+        return Err(LogatoError::RollbackDetected {
             expected_min_seq: last_seen_seq,
             observed_seq: current_tip.tip_seq,
         });
     }
     if last_seen_seq == current_tip.tip_seq && !same(&last_seen_hash, &current_tip.tip_hash) {
-        return Err(ScoreError::ChainIntegrityViolation(format!(
+        return Err(LogatoError::ChainIntegrityViolation(format!(
             "split-view fork detected at seq {last_seen_seq}"
         )));
     }
     if let Some(entry) = entries.iter().find(|e| e.seq == last_seen_seq)
         && !same(&entry.entry_hash, &last_seen_hash)
     {
-        return Err(ScoreError::ChainIntegrityViolation(format!(
+        return Err(LogatoError::ChainIntegrityViolation(format!(
             "history rewritten at seq {last_seen_seq}"
         )));
     }
@@ -1474,12 +1477,12 @@ mod tests {
         (id == key.key_id()).then_some(key)
     }
 
-    fn entry(seq: u64, prev_hash: [u8; 32]) -> Result<SignedAuditEntry, ScoreError> {
+    fn entry(seq: u64, prev_hash: [u8; 32]) -> Result<SignedAuditEntry, LogatoError> {
         let event = AuditEvent::new(AuditSeverity::Info, "a").with_attr("k", "v");
         SignedAuditEntry::create(seq, LOG, 1, prev_hash, &event, None, &signer())
     }
 
-    fn pruned(from_seq: u64, to_seq: u64) -> Result<PrunedRangeSummary, ScoreError> {
+    fn pruned(from_seq: u64, to_seq: u64) -> Result<PrunedRangeSummary, LogatoError> {
         pruned_in(LOG, from_seq, to_seq)
     }
 
@@ -1487,7 +1490,7 @@ mod tests {
         log_id: LogId,
         from_seq: u64,
         to_seq: u64,
-    ) -> Result<PrunedRangeSummary, ScoreError> {
+    ) -> Result<PrunedRangeSummary, LogatoError> {
         let mut summary = PrunedRangeSummary {
             log_id,
             from_seq,
@@ -1516,7 +1519,7 @@ mod tests {
     }
 
     #[test]
-    fn the_last_sequence_number_is_refused() -> Result<(), ScoreError> {
+    fn the_last_sequence_number_is_refused() -> Result<(), LogatoError> {
         let checkpoint = |seq| AuditCheckpoint::sign(LOG, seq, [2; 32], 1, None, &signer());
         let last = entry(u64::MAX, [2; 32])?;
         let before_last = checkpoint(u64::MAX - 1)?;
@@ -1532,7 +1535,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pruned_range_never_leads_backwards() -> Result<(), ScoreError> {
+    fn a_pruned_range_never_leads_backwards() -> Result<(), LogatoError> {
         let anchor = AuditCheckpoint::sign(LOG, 4, [2; 32], 1, None, &signer())?;
         let entries = [entry(9, [2; 32])?];
         let verify = |ranges: &[PrunedRangeSummary]| {
@@ -1546,7 +1549,7 @@ mod tests {
     }
 
     #[test]
-    fn records_of_another_log_are_refused() -> Result<(), ScoreError> {
+    fn records_of_another_log_are_refused() -> Result<(), LogatoError> {
         const OTHER: LogId = LogId::from_bytes([9; 32]);
         let first = entry(1, [0; 32])?;
         let tail = |log| AuditCheckpoint::sign(log, 1, first.entry_hash, 1, None, &signer());
@@ -1568,7 +1571,7 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_cannot_show_another_severity_than_its_event() -> Result<(), ScoreError> {
+    fn an_entry_cannot_show_another_severity_than_its_event() -> Result<(), LogatoError> {
         let key = EncryptionKey::generate()?;
         for key in [None, Some(&key)] {
             let event = AuditEvent::critical("a");
@@ -1593,7 +1596,7 @@ mod tests {
     }
 
     #[test]
-    fn attributes_decode_only_as_they_were_written() -> Result<(), ScoreError> {
+    fn attributes_decode_only_as_they_were_written() -> Result<(), LogatoError> {
         let event = AuditEvent::new(AuditSeverity::Info, "a")
             .with_attr("k", "1")
             .with_attr("m", "2");
@@ -1602,14 +1605,15 @@ mod tests {
         let second = bytes.iter().rposition(|b| *b == b'm');
         for key in *b"ka" {
             let mut changed = bytes.clone();
-            changed[second.ok_or(ScoreError::InvalidEncoding)?] = key;
+            changed[second.ok_or(LogatoError::InvalidEncoding)?] = key;
             assert!(AuditEvent::from_canonical_bytes(&changed).is_err());
         }
         Ok(())
     }
 
     #[test]
-    fn typed_attributes_read_back_exactly_and_text_is_stored_as_before() -> Result<(), ScoreError> {
+    fn typed_attributes_read_back_exactly_and_text_is_stored_as_before() -> Result<(), LogatoError>
+    {
         let mut event = AuditEvent::info("a")
             .with_attr("yes", true)
             .with_attr("no", false);
@@ -1637,7 +1641,7 @@ mod tests {
     }
 
     #[test]
-    fn every_shape_of_event_reads_back_the_same() -> Result<(), ScoreError> {
+    fn every_shape_of_event_reads_back_the_same() -> Result<(), LogatoError> {
         let severities = [
             AuditSeverity::Debug,
             AuditSeverity::Info,
@@ -1675,7 +1679,7 @@ mod tests {
     }
 
     #[test]
-    fn every_changed_byte_of_a_stored_entry_is_noticed() -> Result<(), ScoreError> {
+    fn every_changed_byte_of_a_stored_entry_is_noticed() -> Result<(), LogatoError> {
         let stored = entry(1, [0; 32])?.to_canonical_bytes()?;
         let accepted = |bytes: &[u8]| {
             SignedAuditEntry::from_canonical_bytes(bytes)

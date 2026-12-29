@@ -4,13 +4,13 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use score::{
-    AuditEvent, AuditQuery, AuditSeverity, BackpressurePolicy, ColdBundleStore, ConsoleAuditSink,
-    EncryptionKey, HotAuditStore, LogId, MemoryAuditSink, MemoryColdBundleStore, RetentionPolicy,
-    ScoreError, ScoreLogger, SigningKey, UserId, verify_audit_chain,
+use logato::{
+    AuditEvent, AuditLogger, AuditQuery, AuditSeverity, BackpressurePolicy, ColdBundleStore,
+    ConsoleAuditSink, EncryptionKey, HotAuditStore, LogId, LogatoError, MemoryAuditSink,
+    MemoryColdBundleStore, RetentionPolicy, SigningKey, UserId, verify_audit_chain,
 };
 
-fn main() -> Result<(), ScoreError> {
+fn main() -> Result<(), LogatoError> {
     const DAY_MS: u64 = 86_400_000;
     const LOG: LogId = LogId::from_bytes([1; 32]);
     let authority_kp = SigningKey::generate()?;
@@ -24,7 +24,7 @@ fn main() -> Result<(), ScoreError> {
     // show several weeks. Leave out `with_clock` to use the system clock.
     let day = Arc::new(AtomicU64::new(10));
     let clock = Arc::clone(&day);
-    let logger = ScoreLogger::builder(LOG, authority_kp)
+    let logger = AuditLogger::builder(LOG, authority_kp)
             // Compaction verifies every entry, including the administrator's.
             .with_trusted_signer(admin_kp.verifying_key())
             .minimum_severity(AuditSeverity::Info)

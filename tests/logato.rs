@@ -1,12 +1,12 @@
-//! The front door: `Score` and `Keys`.
+//! The front door: `Logato` and `Keys`.
 #![cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use score::{
-    ArchiveSettings, AttrValue, AuditEvent, AuditRecord, AuditSeverity, DeviceId, EncryptionKey,
-    Keys, LogId, RetentionPolicy, Score, ScoreError, ScoreLogger, Settings, SettingsLimits,
+use logato::{
+    ArchiveSettings, AttrValue, AuditEvent, AuditLogger, AuditRecord, AuditSeverity, DeviceId,
+    EncryptionKey, Keys, LogId, Logato, LogatoError, RetentionPolicy, Settings, SettingsLimits,
     SigningKey, SqliteAuditSink, TraceStatus, UserId,
 };
 
@@ -15,7 +15,7 @@ struct Folder(PathBuf);
 
 impl Folder {
     fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("score-{name}-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("logato-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         Self(path)
     }
@@ -31,25 +31,25 @@ impl Drop for Folder {
     }
 }
 
-fn sql(path: &Path, statement: &str) -> Result<(), ScoreError> {
+fn sql(path: &Path, statement: &str) -> Result<(), LogatoError> {
     rusqlite::Connection::open(path)
         .and_then(|conn| conn.execute_batch(statement))
-        .map_err(|e| ScoreError::Storage(e.to_string()))
+        .map_err(|e| LogatoError::Storage(e.to_string()))
 }
 
 #[test]
-fn a_log_continues_after_reopening_with_saved_keys() -> Result<(), ScoreError> {
+fn a_log_continues_after_reopening_with_saved_keys() -> Result<(), LogatoError> {
     let folder = Folder::new("reopen");
     let saved = Keys::generate()?.to_bytes();
     {
-        let log = Score::open(folder.db(), "app", Keys::from_bytes(&saved))?;
+        let log = Logato::open(folder.db(), "app", Keys::from_bytes(&saved))?;
         log.info("app.started")?;
         log.record(
             &AuditEvent::new(AuditSeverity::Debug, "cache.miss")
                 .with_actor_user(UserId::from_bytes([7; 16])),
         )?;
     }
-    let log = Score::open(folder.db(), "app", Keys::from_bytes(&saved))?;
+    let log = Logato::open(folder.db(), "app", Keys::from_bytes(&saved))?;
     log.warn("login.failed")?;
     assert_eq!(log.verify()?.tip_seq, 3);
     let found = log.query().where_action_prefix("login.").to_vec()?;
@@ -59,18 +59,20 @@ fn a_log_continues_after_reopening_with_saved_keys() -> Result<(), ScoreError> {
 }
 
 #[test]
-fn nothing_readable_reaches_the_disk() -> Result<(), ScoreError> {
+fn nothing_readable_reaches_the_disk() -> Result<(), LogatoError> {
     let folder = Folder::new("disk");
-    let log = Score::open(folder.db(), "app-name-marker", Keys::generate()?)?;
+    let log = Logato::open(folder.db(), "app-name-marker", Keys::generate()?)?;
     log.record(
         &AuditEvent::new(AuditSeverity::Info, "action-marker")
             .with_target("kind-marker", "id-marker")
             .with_attr("key-marker", "value-marker"),
     )?;
     let mut files = 0;
-    for file in std::fs::read_dir(&folder.0).map_err(|e| ScoreError::Storage(e.to_string()))? {
-        let path = file.map_err(|e| ScoreError::Storage(e.to_string()))?.path();
-        let bytes = std::fs::read(path).map_err(|e| ScoreError::Storage(e.to_string()))?;
+    for file in std::fs::read_dir(&folder.0).map_err(|e| LogatoError::Storage(e.to_string()))? {
+        let path = file
+            .map_err(|e| LogatoError::Storage(e.to_string()))?
+            .path();
+        let bytes = std::fs::read(path).map_err(|e| LogatoError::Storage(e.to_string()))?;
         assert!(!bytes.windows(6).any(|w| w == b"marker"));
         files += 1;
     }
@@ -79,18 +81,18 @@ fn nothing_readable_reaches_the_disk() -> Result<(), ScoreError> {
 }
 
 #[test]
-fn other_keys_can_neither_open_nor_continue_the_log() -> Result<(), ScoreError> {
+fn other_keys_can_neither_open_nor_continue_the_log() -> Result<(), LogatoError> {
     let folder = Folder::new("keys");
-    Score::open(folder.db(), "app", Keys::generate()?)?.info("first")?;
-    assert!(Score::open(folder.db(), "app", Keys::generate()?).is_err());
+    Logato::open(folder.db(), "app", Keys::generate()?)?.info("first")?;
+    assert!(Logato::open(folder.db(), "app", Keys::generate()?).is_err());
     Ok(())
 }
 
 #[test]
-fn changed_and_removed_entries_are_noticed() -> Result<(), ScoreError> {
+fn changed_and_removed_entries_are_noticed() -> Result<(), LogatoError> {
     let folder = Folder::new("tamper");
     let saved = Keys::generate()?.to_bytes();
-    let open = || Score::open(folder.db(), "app", Keys::from_bytes(&saved));
+    let open = || Logato::open(folder.db(), "app", Keys::from_bytes(&saved));
     let log = open()?;
     for action in ["one", "two", "three"] {
         log.info(action)?;
@@ -100,29 +102,29 @@ fn changed_and_removed_entries_are_noticed() -> Result<(), ScoreError> {
     // While the log is open, removing the newest entry is noticed without a saved anchor.
     sql(
         &folder.db(),
-        "DELETE FROM score_audit_entries WHERE seq = 3",
+        "DELETE FROM logato_audit_entries WHERE seq = 3",
     )?;
     assert!(log.verify().is_err());
     drop(log);
 
     // After a restart only the saved anchor can tell.
     open()?.verify()?;
-    assert!(Score::open_at(folder.db(), "app", Keys::from_bytes(&saved), anchor).is_err());
+    assert!(Logato::open_at(folder.db(), "app", Keys::from_bytes(&saved), anchor).is_err());
 
     // A gap is always noticed.
     sql(
         &folder.db(),
-        "DELETE FROM score_audit_entries WHERE seq = 1",
+        "DELETE FROM logato_audit_entries WHERE seq = 1",
     )?;
     assert!(open().and_then(|log| log.verify()).is_err());
     Ok(())
 }
 
 #[test]
-fn two_logs_share_a_file_without_mixing() -> Result<(), ScoreError> {
+fn two_logs_share_a_file_without_mixing() -> Result<(), LogatoError> {
     let folder = Folder::new("two");
-    let first = Score::open(folder.db(), "first", Keys::generate()?)?;
-    let second = Score::open(folder.db(), "second", Keys::generate()?)?;
+    let first = Logato::open(folder.db(), "first", Keys::generate()?)?;
+    let second = Logato::open(folder.db(), "second", Keys::generate()?)?;
     first.info("a")?;
     second.info("b")?;
     first.info("c")?;
@@ -133,14 +135,14 @@ fn two_logs_share_a_file_without_mixing() -> Result<(), ScoreError> {
 }
 
 #[test]
-fn archiving_keeps_the_log_valid_and_open() -> Result<(), ScoreError> {
+fn archiving_keeps_the_log_valid_and_open() -> Result<(), LogatoError> {
     let folder = Folder::new("archive");
     let saved = Keys::generate()?.to_bytes();
     // Two entries from long ago, then one from now.
     let (mut seed, mut key) = ([0; 32], [0; 32]);
     seed.copy_from_slice(&saved[..32]);
     key.copy_from_slice(&saved[32..]);
-    let old = ScoreLogger::builder(LogId::named("app"), SigningKey::from_seed(seed))
+    let old = AuditLogger::builder(LogId::named("app"), SigningKey::from_seed(seed))
         .encrypted_with(EncryptionKey::from_bytes(key))
         .with_clock(|| 1_000)
         .write_to(Arc::new(SqliteAuditSink::open_file(folder.db())?))
@@ -148,7 +150,7 @@ fn archiving_keeps_the_log_valid_and_open() -> Result<(), ScoreError> {
     old.info("old.one")?;
     old.info("old.two")?;
     drop(old);
-    let log = Score::open(folder.db(), "app", Keys::from_bytes(&saved))?;
+    let log = Logato::open(folder.db(), "app", Keys::from_bytes(&saved))?;
     log.info("new")?;
     let policy = RetentionPolicy::builder()
         .min_hot_age_days(1)
@@ -160,20 +162,20 @@ fn archiving_keeps_the_log_valid_and_open() -> Result<(), ScoreError> {
     let anchor = log.anchor()?;
     drop(log);
 
-    let log = Score::open_at(folder.db(), "app", Keys::from_bytes(&saved), anchor)?;
+    let log = Logato::open_at(folder.db(), "app", Keys::from_bytes(&saved), anchor)?;
     log.info("after")?;
     assert_eq!(log.verify()?.tip_seq, 4);
     Ok(())
 }
 
 #[test]
-fn a_database_from_another_version_is_refused_unchanged() -> Result<(), ScoreError> {
+fn a_database_from_another_version_is_refused_unchanged() -> Result<(), LogatoError> {
     let folder = Folder::new("schema");
     drop(SqliteAuditSink::open_file(folder.db())?);
-    sql(&folder.db(), "UPDATE score_schema SET checksum = x'00'")?;
+    sql(&folder.db(), "UPDATE logato_schema SET checksum = x'00'")?;
     assert!(matches!(
         SqliteAuditSink::open_file(folder.db()),
-        Err(ScoreError::Storage(msg)) if msg.contains("different version")
+        Err(LogatoError::Storage(msg)) if msg.contains("different version")
     ));
     Ok(())
 }
@@ -186,25 +188,25 @@ fn old_entries_leave_at_once() -> RetentionPolicy {
 }
 
 #[test]
-fn an_unknown_signer_is_refused_instead_of_breaking_the_log() -> Result<(), ScoreError> {
+fn an_unknown_signer_is_refused_instead_of_breaking_the_log() -> Result<(), LogatoError> {
     let folder = Folder::new("signer");
     let saved = Keys::generate()?.to_bytes();
-    let log = Score::open(folder.db(), "app", Keys::from_bytes(&saved))?;
+    let log = Logato::open(folder.db(), "app", Keys::from_bytes(&saved))?;
     log.info("one")?;
     let event = AuditEvent::new(AuditSeverity::Info, "two");
     let stranger = SigningKey::generate()?;
     assert!(log.logger().log_signed_by(&event, &stranger).is_err());
     assert_eq!(log.verify()?.tip_seq, 1);
     drop(log);
-    Score::open(folder.db(), "app", Keys::from_bytes(&saved))?;
+    Logato::open(folder.db(), "app", Keys::from_bytes(&saved))?;
     Ok(())
 }
 
 #[test]
-fn a_second_copy_of_an_open_log_cannot_add_entries_out_of_place() -> Result<(), ScoreError> {
+fn a_second_copy_of_an_open_log_cannot_add_entries_out_of_place() -> Result<(), LogatoError> {
     let folder = Folder::new("second");
     let saved = Keys::generate()?.to_bytes();
-    let open = || Score::open(folder.db(), "app", Keys::from_bytes(&saved));
+    let open = || Logato::open(folder.db(), "app", Keys::from_bytes(&saved));
     let first = open()?;
     first.info("one")?;
     let second = open()?;
@@ -219,9 +221,9 @@ fn a_second_copy_of_an_open_log_cannot_add_entries_out_of_place() -> Result<(), 
 }
 
 #[test]
-fn threads_can_record_archive_and_verify_at_once() -> Result<(), ScoreError> {
+fn threads_can_record_archive_and_verify_at_once() -> Result<(), LogatoError> {
     let folder = Folder::new("threads");
-    let log = Score::open(folder.db(), "app", Keys::generate()?)?;
+    let log = Logato::open(folder.db(), "app", Keys::generate()?)?;
     let archive = folder.0.join("archive");
     let results = std::thread::scope(|scope| {
         let mut work = Vec::new();
@@ -231,14 +233,14 @@ fn threads_can_record_archive_and_verify_at_once() -> Result<(), ScoreError> {
                     let report = log.compact(&archive, old_entries_leave_at_once())?;
                     report
                         .cold_continuity_error
-                        .map_or(Ok(()), |e| Err(ScoreError::Storage(e)))
+                        .map_or(Ok(()), |e| Err(LogatoError::Storage(e)))
                 })
             }));
             work.push(scope.spawn(|| (0..40).try_for_each(|_| log.info("busy"))));
             work.push(scope.spawn(|| (0..40).try_for_each(|_| log.verify().map(drop))));
         }
         work.into_iter()
-            .map(|w| w.join().unwrap_or(Err(ScoreError::InvalidEncoding)))
+            .map(|w| w.join().unwrap_or(Err(LogatoError::InvalidEncoding)))
             .collect::<Vec<_>>()
     });
     for result in results {
@@ -249,17 +251,17 @@ fn threads_can_record_archive_and_verify_at_once() -> Result<(), ScoreError> {
 }
 
 #[test]
-fn archives_survive_a_lost_database() -> Result<(), ScoreError> {
+fn archives_survive_a_lost_database() -> Result<(), LogatoError> {
     let folder = Folder::new("lost");
     let saved = Keys::generate()?.to_bytes();
     let archive = folder.0.join("archive");
     let files = || {
         std::fs::read_dir(&archive)
             .map(Iterator::count)
-            .map_err(|e| ScoreError::Storage(e.to_string()))
+            .map_err(|e| LogatoError::Storage(e.to_string()))
     };
     for (name, expected) in [("first.db", 1), ("second.db", 2)] {
-        let log = Score::open(folder.0.join(name), "app", Keys::from_bytes(&saved))?;
+        let log = Logato::open(folder.0.join(name), "app", Keys::from_bytes(&saved))?;
         log.info(name)?;
         let report = log.compact(&archive, old_entries_leave_at_once())?;
         assert_eq!(files()?, expected);
@@ -269,22 +271,22 @@ fn archives_survive_a_lost_database() -> Result<(), ScoreError> {
 }
 
 #[test]
-fn a_shared_connection_keeps_its_settings_and_refuses_open_transactions() -> Result<(), ScoreError>
+fn a_shared_connection_keeps_its_settings_and_refuses_open_transactions() -> Result<(), LogatoError>
 {
-    let storage = |e: rusqlite::Error| ScoreError::Storage(e.to_string());
+    let storage = |e: rusqlite::Error| LogatoError::Storage(e.to_string());
     let folder = Folder::new("shared");
-    std::fs::create_dir_all(&folder.0).map_err(|e| ScoreError::Storage(e.to_string()))?;
+    std::fs::create_dir_all(&folder.0).map_err(|e| LogatoError::Storage(e.to_string()))?;
     let conn = rusqlite::Connection::open(folder.db()).map_err(storage)?;
     conn.execute_batch("PRAGMA synchronous = EXTRA; PRAGMA foreign_keys = OFF;")
         .map_err(storage)?;
     let sink = Arc::new(SqliteAuditSink::from_shared(Arc::new(Mutex::new(conn)))?);
     let shared = sink.shared_connection();
     let run = |statement: &str| {
-        let conn = shared.lock().map_err(|_| ScoreError::InvalidEncoding)?;
+        let conn = shared.lock().map_err(|_| LogatoError::InvalidEncoding)?;
         conn.execute_batch(statement).map_err(storage)
     };
     {
-        let conn = shared.lock().map_err(|_| ScoreError::InvalidEncoding)?;
+        let conn = shared.lock().map_err(|_| LogatoError::InvalidEncoding)?;
         for (name, expected) in [("synchronous", 3), ("foreign_keys", 0)] {
             let value: i64 = conn
                 .pragma_query_value(None, name, |row| row.get(0))
@@ -292,7 +294,7 @@ fn a_shared_connection_keeps_its_settings_and_refuses_open_transactions() -> Res
             assert_eq!(value, expected, "{name}");
         }
     }
-    let logger = ScoreLogger::builder(LogId::named("app"), SigningKey::generate()?)
+    let logger = AuditLogger::builder(LogId::named("app"), SigningKey::generate()?)
         .encrypted_with(EncryptionKey::generate()?)
         .write_to(sink)
         .build()?;
@@ -305,28 +307,28 @@ fn a_shared_connection_keeps_its_settings_and_refuses_open_transactions() -> Res
 }
 
 #[test]
-fn entries_of_another_log_are_noticed() -> Result<(), ScoreError> {
+fn entries_of_another_log_are_noticed() -> Result<(), LogatoError> {
     let folder = Folder::new("moved");
     let keys = Keys::generate()?;
-    let empty = Score::open(folder.db(), "empty", keys.clone())?;
-    Score::open(folder.db(), "full", keys)?.info("one")?;
+    let empty = Logato::open(folder.db(), "empty", keys.clone())?;
+    Logato::open(folder.db(), "full", keys)?.info("one")?;
     let rusqlite =
-        rusqlite::Connection::open(folder.db()).map_err(|e| ScoreError::Storage(e.to_string()))?;
+        rusqlite::Connection::open(folder.db()).map_err(|e| LogatoError::Storage(e.to_string()))?;
     rusqlite
         .execute(
-            "UPDATE score_audit_entries SET log_id = ?1",
+            "UPDATE logato_audit_entries SET log_id = ?1",
             [LogId::named("empty").as_bytes().as_slice()],
         )
-        .map_err(|e| ScoreError::Storage(e.to_string()))?;
+        .map_err(|e| LogatoError::Storage(e.to_string()))?;
     assert!(empty.verify().is_err());
     Ok(())
 }
 
 #[test]
-fn oversized_events_and_cut_short_searches_are_errors() -> Result<(), ScoreError> {
-    let log = Score::in_memory("app", Keys::generate()?)?;
-    let huge = AuditEvent::new(AuditSeverity::Info, "x".repeat(score::MAX_EVENT_BYTES));
-    assert!(matches!(log.record(&huge), Err(ScoreError::Config(_))));
+fn oversized_events_and_cut_short_searches_are_errors() -> Result<(), LogatoError> {
+    let log = Logato::in_memory("app", Keys::generate()?)?;
+    let huge = AuditEvent::new(AuditSeverity::Info, "x".repeat(logato::MAX_EVENT_BYTES));
+    assert!(matches!(log.record(&huge), Err(LogatoError::Config(_))));
     for _ in 0..3 {
         log.info("small")?;
     }
@@ -338,13 +340,13 @@ fn oversized_events_and_cut_short_searches_are_errors() -> Result<(), ScoreError
 
 /// Several programs start at once and all open the same new file.
 #[test]
-fn several_programs_can_open_a_new_file_at_once() -> Result<(), ScoreError> {
-    const NAME: &str = "SCORE_TEST_OPEN";
+fn several_programs_can_open_a_new_file_at_once() -> Result<(), LogatoError> {
+    const NAME: &str = "LOGATO_TEST_OPEN";
     if let Some(path) = std::env::var_os(NAME) {
         return SqliteAuditSink::open_file(path).map(drop);
     }
     let folder = Folder::new("programs");
-    let program = std::env::current_exe().map_err(|e| ScoreError::Storage(e.to_string()))?;
+    let program = std::env::current_exe().map_err(|e| LogatoError::Storage(e.to_string()))?;
     for round in 0..8 {
         let path = folder.0.join(format!("{round}.db"));
         let running: Vec<_> = (0..4)
@@ -359,24 +361,27 @@ fn several_programs_can_open_a_new_file_at_once() -> Result<(), ScoreError> {
         for child in running {
             let status = child
                 .and_then(|mut c| c.wait())
-                .map_err(|e| ScoreError::Storage(e.to_string()))?;
+                .map_err(|e| LogatoError::Storage(e.to_string()))?;
             assert!(status.success(), "round {round}");
         }
     }
     Ok(())
 }
 
-fn settings_entries(log: &Score) -> Result<Vec<AuditEvent>, ScoreError> {
-    let found = log.query().where_action_prefix("score.settings").to_vec()?;
+fn settings_entries(log: &Logato) -> Result<Vec<AuditEvent>, LogatoError> {
+    let found = log
+        .query()
+        .where_action_prefix("logato.settings")
+        .to_vec()?;
     Ok(found.into_iter().filter_map(|r| r.event).collect())
 }
 
 #[test]
-fn settings_are_followed_and_recorded_each_time() -> Result<(), ScoreError> {
+fn settings_are_followed_and_recorded_each_time() -> Result<(), LogatoError> {
     let folder = Folder::new("settings");
     let (keys, limits) = (Keys::generate()?, SettingsLimits::default());
     let mut settings = Settings::new(folder.db(), "app");
-    let log = Score::open_with(&settings, limits, keys.clone(), None)?;
+    let log = Logato::open_with(&settings, limits, keys.clone(), None)?;
     log.record(&AuditEvent::new(AuditSeverity::Debug, "cache.miss"))?;
     assert_eq!(log.verify()?.tip_seq, 2);
     let anchor = log.anchor()?;
@@ -388,7 +393,7 @@ fn settings_are_followed_and_recorded_each_time() -> Result<(), ScoreError> {
         min_hot_age_days: 30,
         max_retention_days: 365,
     });
-    let log = Score::open_with(&settings, limits, keys.clone(), Some(anchor))?;
+    let log = Logato::open_with(&settings, limits, keys.clone(), Some(anchor))?;
     log.record(&AuditEvent::new(AuditSeverity::Debug, "cache.miss"))?;
     log.info("app.started")?;
     assert_eq!(log.verify()?.tip_seq, 4);
@@ -412,17 +417,17 @@ fn settings_are_followed_and_recorded_each_time() -> Result<(), ScoreError> {
         Settings::new(folder.db(), "other"),
     ];
     for moved in elsewhere {
-        let opened = Score::open_with(&moved, limits, keys.clone(), Some(anchor));
-        assert!(matches!(opened, Err(ScoreError::RollbackDetected { .. })));
+        let opened = Logato::open_with(&moved, limits, keys.clone(), Some(anchor));
+        assert!(matches!(opened, Err(LogatoError::RollbackDetected { .. })));
     }
     Ok(())
 }
 
 #[test]
-fn settings_cannot_weaken_the_log_past_the_limits() -> Result<(), ScoreError> {
+fn settings_cannot_weaken_the_log_past_the_limits() -> Result<(), LogatoError> {
     let folder = Folder::new("limits");
     let open = |settings: &Settings, limits| {
-        Score::open_with(settings, limits, Keys::generate()?, None).map(drop)
+        Logato::open_with(settings, limits, Keys::generate()?, None).map(drop)
     };
     let archive = |max_retention_days| {
         Some(ArchiveSettings {
@@ -465,7 +470,7 @@ fn settings_cannot_weaken_the_log_past_the_limits() -> Result<(), ScoreError> {
         highest_minimum_severity: AuditSeverity::Critical,
         least_retention_days: 1,
     };
-    let log = Score::open_with(&quiet, limits, Keys::generate()?, None)?;
+    let log = Logato::open_with(&quiet, limits, Keys::generate()?, None)?;
     log.warn("login.failed")?;
     assert_eq!(settings_entries(&log)?.len(), 1);
     assert_eq!(log.verify()?.tip_seq, 1);
@@ -523,8 +528,8 @@ fn settings_files_are_read_strictly() {
 }
 
 #[test]
-fn every_shorthand_records_its_severity_at_the_current_time() -> Result<(), ScoreError> {
-    let log = Score::in_memory("app", Keys::generate()?)?;
+fn every_shorthand_records_its_severity_at_the_current_time() -> Result<(), LogatoError> {
+    let log = Logato::in_memory("app", Keys::generate()?)?;
     let now = || {
         std::time::UNIX_EPOCH
             .elapsed()
@@ -572,8 +577,8 @@ fn every_shorthand_records_its_severity_at_the_current_time() -> Result<(), Scor
 }
 
 #[test]
-fn a_scope_adds_its_details_and_events_keep_their_own() -> Result<(), ScoreError> {
-    let log = Score::in_memory("app", Keys::generate()?)?;
+fn a_scope_adds_its_details_and_events_keep_their_own() -> Result<(), LogatoError> {
+    let log = Logato::in_memory("app", Keys::generate()?)?;
     let (ada, sam) = (UserId::from_bytes([1; 16]), UserId::from_bytes([2; 16]));
     let (phone, laptop) = (DeviceId::from_bytes([3; 16]), DeviceId::from_bytes([4; 16]));
     let tenant = log.scope().with_attr("tenant", "acme");
@@ -619,11 +624,11 @@ fn a_scope_adds_its_details_and_events_keep_their_own() -> Result<(), ScoreError
 }
 
 #[test]
-fn a_record_is_one_line_of_json_that_its_own_text_cannot_fake() -> Result<(), ScoreError> {
+fn a_record_is_one_line_of_json_that_its_own_text_cannot_fake() -> Result<(), LogatoError> {
     let parse = |line: &str| {
-        serde_json::from_str::<serde_json::Value>(line).map_err(|_| ScoreError::InvalidEncoding)
+        serde_json::from_str::<serde_json::Value>(line).map_err(|_| LogatoError::InvalidEncoding)
     };
-    let log = Score::in_memory("app", Keys::generate()?)?;
+    let log = Logato::in_memory("app", Keys::generate()?)?;
     log.info("plain")?;
     let (user, device) = (UserId::from_bytes([1; 16]), DeviceId::from_bytes([2; 16]));
     let hostile = "a\",\"seq\":9}\r\n{\"@m\":\"forged\"";
@@ -690,8 +695,8 @@ fn a_record_is_one_line_of_json_that_its_own_text_cannot_fake() -> Result<(), Sc
 }
 
 #[test]
-fn default_details_reach_every_entry_and_never_replace_its_own() -> Result<(), ScoreError> {
-    let log = Score::in_memory("app", Keys::generate()?)?
+fn default_details_reach_every_entry_and_never_replace_its_own() -> Result<(), LogatoError> {
+    let log = Logato::in_memory("app", Keys::generate()?)?
         .with_default_attr("version", "1.4.2")
         .with_default_attr("workers", 4);
     log.info("plain")?;
@@ -729,7 +734,7 @@ fn a_plaintext_file_copies_what_the_log_holds() -> Result<(), Box<dyn std::error
     let saved = Keys::generate()?.to_bytes();
     let hostile = "line\nbreak \"}{";
     {
-        let log = Score::open(folder.db(), "app", Keys::from_bytes(&saved))?;
+        let log = Logato::open(folder.db(), "app", Keys::from_bytes(&saved))?;
         log.info("before.copy")?;
         let log = log
             .with_plaintext_file(&copy)?
@@ -740,7 +745,7 @@ fn a_plaintext_file_copies_what_the_log_holds() -> Result<(), Box<dyn std::error
         job.finish()?;
     }
     // A later run continues the same file.
-    let log = Score::open(folder.db(), "app", Keys::from_bytes(&saved))?;
+    let log = Logato::open(folder.db(), "app", Keys::from_bytes(&saved))?;
     let log = log.with_plaintext_file(&copy)?;
     log.info("second.run")?;
 
@@ -773,10 +778,10 @@ fn a_plaintext_file_never_holds_an_entry_that_the_log_refused()
 -> Result<(), Box<dyn std::error::Error>> {
     let folder = Folder::new("plaintext-refused");
     let copy = folder.0.join("audit.jsonl");
-    let log = Score::open(folder.db(), "app", Keys::generate()?)?.with_plaintext_file(&copy)?;
+    let log = Logato::open(folder.db(), "app", Keys::generate()?)?.with_plaintext_file(&copy)?;
     sql(
         &folder.db(),
-        "CREATE TRIGGER full BEFORE INSERT ON score_audit_entries
+        "CREATE TRIGGER full BEFORE INSERT ON logato_audit_entries
          BEGIN SELECT RAISE(ABORT, 'disk full'); END",
     )?;
     assert!(log.info("refused").is_err());

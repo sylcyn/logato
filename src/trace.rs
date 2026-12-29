@@ -1,4 +1,4 @@
-//! Correlated traces and nested spans for `score`.
+//! Correlated traces and nested spans for `logato`.
 //!
 //! A trace correlates a sequence of audit events across a single logical job, session, or
 //! multi-step operation via a shared [`TraceId`], while nested child spans link sub-tasks
@@ -15,9 +15,9 @@ use crate::crypto::{SigningKey, hash, random};
 use crate::domain::{
     AttrValue, AuditEvent, AuditSeverity, SignedAuditEntry, SpanBookend, shorthands,
 };
-use crate::error::ScoreError;
+use crate::error::LogatoError;
 use crate::id::{DeviceId, SpanId, TraceId, UserId};
-use crate::logger::ScoreLogger;
+use crate::logger::AuditLogger;
 use crate::query::AuditRecord;
 
 /// Maximum byte length of a trace or span name, and of the action of any event carrying a
@@ -39,7 +39,7 @@ pub const MAX_TRACE_FAILURE_CODE_BYTES: usize = 64;
 pub const MAX_TRACE_TARGET_BYTES: usize = 256;
 
 const TRUNCATION_MARKER: &str = "...[truncated]";
-const ROOT_SPAN_DOMAIN: &[u8] = b"score.v1.root-span\0";
+const ROOT_SPAN_DOMAIN: &[u8] = b"logato.v1.root-span\0";
 const CONTEXT_VERSION: u8 = 1;
 
 fn truncate_with_marker(value: &str, max_bytes: usize) -> String {
@@ -56,13 +56,13 @@ fn truncate_with_marker(value: &str, max_bytes: usize) -> String {
 /// Applies the trace size limits to an event carrying a trace id: an over-long action, target
 /// kind, target id or attribute key, or too many attributes, is rejected; over-long attribute
 /// values are truncated.
-pub(crate) fn bound_trace_event(event: &AuditEvent) -> Result<AuditEvent, ScoreError> {
+pub(crate) fn bound_trace_event(event: &AuditEvent) -> Result<AuditEvent, LogatoError> {
     let max_action = MAX_TRACE_NAME_BYTES
         + event
             .bookend()
             .map_or(0, |bookend| bookend.suffix().len() + 1);
     if event.action.len() > max_action {
-        return Err(ScoreError::Config(format!(
+        return Err(LogatoError::Config(format!(
             "traced event action exceeds {MAX_TRACE_NAME_BYTES} bytes"
         )));
     }
@@ -71,12 +71,12 @@ pub(crate) fn bound_trace_event(event: &AuditEvent) -> Result<AuditEvent, ScoreE
         .flatten()
         .any(|t| t.len() > MAX_TRACE_TARGET_BYTES)
     {
-        return Err(ScoreError::Config(format!(
+        return Err(LogatoError::Config(format!(
             "traced event target exceeds {MAX_TRACE_TARGET_BYTES} bytes"
         )));
     }
     if event.attributes.len() > MAX_TRACE_ATTRS_PER_EVENT {
-        return Err(ScoreError::Config(format!(
+        return Err(LogatoError::Config(format!(
             "traced event carries more than {MAX_TRACE_ATTRS_PER_EVENT} attributes"
         )));
     }
@@ -85,7 +85,7 @@ pub(crate) fn bound_trace_event(event: &AuditEvent) -> Result<AuditEvent, ScoreE
         .keys()
         .any(|k| k.len() > MAX_TRACE_ATTR_KEY_BYTES)
     {
-        return Err(ScoreError::Config(format!(
+        return Err(LogatoError::Config(format!(
             "traced event attribute key exceeds {MAX_TRACE_ATTR_KEY_BYTES} bytes"
         )));
     }
@@ -101,25 +101,27 @@ pub(crate) fn bound_trace_event(event: &AuditEvent) -> Result<AuditEvent, ScoreE
 }
 
 /// Generates a fresh, non-nil CSPRNG 128-bit [`TraceId`].
-pub fn generate_trace_id() -> Result<TraceId, ScoreError> {
+pub fn generate_trace_id() -> Result<TraceId, LogatoError> {
     for _ in 0..4 {
         let id = TraceId::from_bytes(random::<16>()?);
         if !id.is_nil() {
             return Ok(id);
         }
     }
-    Err(ScoreError::Config("CSPRNG produced nil TraceId".to_owned()))
+    Err(LogatoError::Config(
+        "CSPRNG produced nil TraceId".to_owned(),
+    ))
 }
 
 /// Generates a fresh, non-nil CSPRNG 128-bit [`SpanId`].
-pub fn generate_span_id() -> Result<SpanId, ScoreError> {
+pub fn generate_span_id() -> Result<SpanId, LogatoError> {
     for _ in 0..4 {
         let id = SpanId::from_bytes(random::<16>()?);
         if !id.is_nil() {
             return Ok(id);
         }
     }
-    Err(ScoreError::Config("CSPRNG produced nil SpanId".to_owned()))
+    Err(LogatoError::Config("CSPRNG produced nil SpanId".to_owned()))
 }
 
 /// Returns the [`SpanId`] of the root span of `trace_id`.
@@ -161,16 +163,16 @@ impl TraceContext {
     pub const ENCODED_LEN: usize = 84;
 
     /// Generates the root [`TraceContext`] of a new trace with a fresh CSPRNG [`TraceId`].
-    pub fn new_root() -> Result<Self, ScoreError> {
+    pub fn new_root() -> Result<Self, LogatoError> {
         Ok(Self::root_of(generate_trace_id()?))
     }
 
-    fn nil_checked(self) -> Result<Self, ScoreError> {
+    fn nil_checked(self) -> Result<Self, LogatoError> {
         if self.trace_id.is_nil()
             || self.span_id.is_nil()
             || self.parent_span_id.is_some_and(|p| p.is_nil())
         {
-            return Err(ScoreError::Config(
+            return Err(LogatoError::Config(
                 "trace context must not contain nil identifiers".to_owned(),
             ));
         }
@@ -189,9 +191,9 @@ impl TraceContext {
 
     /// Creates a new span attached to an existing [`TraceId`] as a direct child of that trace's
     /// root span.
-    pub fn for_trace(trace_id: TraceId) -> Result<Self, ScoreError> {
+    pub fn for_trace(trace_id: TraceId) -> Result<Self, LogatoError> {
         if trace_id.is_nil() {
-            return Err(ScoreError::Config("trace_id must not be nil".to_owned()));
+            return Err(LogatoError::Config("trace_id must not be nil".to_owned()));
         }
         Self::root_of(trace_id).child()
     }
@@ -204,9 +206,9 @@ impl TraceContext {
 
     /// Derives a nested child [`TraceContext`] whose `parent_span_id` is `Some(self.span_id)`,
     /// inheriting the acting user and device.
-    pub fn child(&self) -> Result<Self, ScoreError> {
+    pub fn child(&self) -> Result<Self, LogatoError> {
         if self.trace_id.is_nil() || self.span_id.is_nil() {
-            return Err(ScoreError::Config(
+            return Err(LogatoError::Config(
                 "parent trace context must not contain nil identifiers".to_owned(),
             ));
         }
@@ -222,7 +224,7 @@ impl TraceContext {
     /// Encodes this context into its fixed [`Self::ENCODED_LEN`]-byte form: a version byte,
     /// `trace_id`, `span_id`, then a presence byte and 16 bytes each for `parent_span_id`,
     /// `actor_user`, and `actor_device`. Fails if any identifier is nil.
-    pub fn to_bytes(&self) -> Result<[u8; Self::ENCODED_LEN], ScoreError> {
+    pub fn to_bytes(&self) -> Result<[u8; Self::ENCODED_LEN], LogatoError> {
         self.nil_checked()?;
         let mut out = [0u8; Self::ENCODED_LEN];
         out[0] = CONTEXT_VERSION;
@@ -244,23 +246,23 @@ impl TraceContext {
 
     /// Decodes a context produced by [`Self::to_bytes`], rejecting a wrong length or version,
     /// nil identifiers, and non-canonical optional fields.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ScoreError> {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, LogatoError> {
         let bytes: &[u8; Self::ENCODED_LEN] =
-            bytes.try_into().map_err(|_| ScoreError::InvalidEncoding)?;
+            bytes.try_into().map_err(|_| LogatoError::InvalidEncoding)?;
         if bytes[0] != CONTEXT_VERSION {
-            return Err(ScoreError::InvalidEncoding);
+            return Err(LogatoError::InvalidEncoding);
         }
-        let id_at = |start: usize| -> Result<[u8; 16], ScoreError> {
+        let id_at = |start: usize| -> Result<[u8; 16], LogatoError> {
             bytes[start..start + 16]
                 .try_into()
-                .map_err(|_| ScoreError::InvalidEncoding)
+                .map_err(|_| LogatoError::InvalidEncoding)
         };
-        let optional_at = |start: usize| -> Result<Option<[u8; 16]>, ScoreError> {
+        let optional_at = |start: usize| -> Result<Option<[u8; 16]>, LogatoError> {
             let id = id_at(start + 1)?;
             match bytes[start] {
                 0 if id == [0u8; 16] => Ok(None),
                 1 => Ok(Some(id)),
-                _ => Err(ScoreError::InvalidEncoding),
+                _ => Err(LogatoError::InvalidEncoding),
             }
         };
         Self {
@@ -271,7 +273,7 @@ impl TraceContext {
             actor_device: optional_at(67)?.map(DeviceId::from_bytes),
         }
         .nil_checked()
-        .map_err(|_| ScoreError::InvalidEncoding)
+        .map_err(|_| LogatoError::InvalidEncoding)
     }
 }
 
@@ -287,7 +289,7 @@ enum ContextMode {
 /// trace/span identifiers and any configured actor, target, or attributes.
 #[must_use = "a trace builder records nothing until `start` is called"]
 pub struct AuditTraceBuilder<'a> {
-    logger: &'a ScoreLogger,
+    logger: &'a AuditLogger,
     name: String,
     mode: ContextMode,
     severity: AuditSeverity,
@@ -299,7 +301,7 @@ pub struct AuditTraceBuilder<'a> {
 }
 
 impl<'a> AuditTraceBuilder<'a> {
-    fn new(logger: &'a ScoreLogger, name: impl Into<String>, mode: ContextMode) -> Self {
+    fn new(logger: &'a AuditLogger, name: impl Into<String>, mode: ContextMode) -> Self {
         let (actor_user, actor_device) = match &mode {
             ContextMode::ChildOf(parent) => (parent.actor_user, parent.actor_device),
             ContextMode::NewRoot | ContextMode::AttachTrace(_) => (None, None),
@@ -317,12 +319,12 @@ impl<'a> AuditTraceBuilder<'a> {
         }
     }
 
-    pub(crate) fn new_root(logger: &'a ScoreLogger, name: impl Into<String>) -> Self {
+    pub(crate) fn new_root(logger: &'a AuditLogger, name: impl Into<String>) -> Self {
         Self::new(logger, name, ContextMode::NewRoot)
     }
 
     pub(crate) fn attach_trace(
-        logger: &'a ScoreLogger,
+        logger: &'a AuditLogger,
         trace_id: TraceId,
         name: impl Into<String>,
     ) -> Self {
@@ -330,7 +332,7 @@ impl<'a> AuditTraceBuilder<'a> {
     }
 
     pub(crate) fn child_of(
-        logger: &'a ScoreLogger,
+        logger: &'a AuditLogger,
         parent: TraceContext,
         name: impl Into<String>,
     ) -> Self {
@@ -389,14 +391,14 @@ impl<'a> AuditTraceBuilder<'a> {
     ///   their own severity as usual.
     ///
     /// Fails if `name` is empty or longer than [`MAX_TRACE_NAME_BYTES`].
-    pub fn start(self) -> Result<AuditTrace<'a>, ScoreError> {
+    pub fn start(self) -> Result<AuditTrace<'a>, LogatoError> {
         if self.name.trim().is_empty() {
-            return Err(ScoreError::Config(
+            return Err(LogatoError::Config(
                 "trace or span name must not be empty".to_owned(),
             ));
         }
         if self.name.len() > MAX_TRACE_NAME_BYTES {
-            return Err(ScoreError::Config(format!(
+            return Err(LogatoError::Config(format!(
                 "trace or span name exceeds {MAX_TRACE_NAME_BYTES} bytes"
             )));
         }
@@ -431,7 +433,7 @@ impl<'a> AuditTraceBuilder<'a> {
             }
             if let Err(err) = self.logger.write_bookend(&start_event, now_ms) {
                 // Without a recorded start there is no span to mark as abandoned.
-                trace.closed = !matches!(err, ScoreError::PartialWrite { .. });
+                trace.closed = !matches!(err, LogatoError::PartialWrite { .. });
                 return Err(err);
             }
         }
@@ -451,7 +453,7 @@ impl<'a> AuditTraceBuilder<'a> {
 /// best-effort `<name>.abandoned` bookend, so the trace does not stay in progress forever. Errors while writing it are ignored.
 #[must_use = "dropping a trace handle without finishing it records the span as abandoned"]
 pub struct AuditTrace<'a> {
-    logger: &'a ScoreLogger,
+    logger: &'a AuditLogger,
     name: String,
     context: TraceContext,
     severity: AuditSeverity,
@@ -506,7 +508,7 @@ impl<'a> AuditTrace<'a> {
     }
 
     /// Shorthand that immediately starts a nested child span and emits `<name>.started`.
-    pub fn start_span(&self, name: impl Into<String>) -> Result<AuditTrace<'a>, ScoreError> {
+    pub fn start_span(&self, name: impl Into<String>) -> Result<AuditTrace<'a>, LogatoError> {
         self.span(name).start()
     }
 
@@ -527,7 +529,7 @@ impl<'a> AuditTrace<'a> {
     /// The event must respect the trace size limits ([`MAX_TRACE_NAME_BYTES`] for its action,
     /// [`MAX_TRACE_TARGET_BYTES`], [`MAX_TRACE_ATTRS_PER_EVENT`], [`MAX_TRACE_ATTR_KEY_BYTES`]);
     /// attribute values longer than [`MAX_TRACE_ATTR_VALUE_BYTES`] are truncated.
-    pub fn log(&self, event: &AuditEvent) -> Result<Option<SignedAuditEntry>, ScoreError> {
+    pub fn log(&self, event: &AuditEvent) -> Result<Option<SignedAuditEntry>, LogatoError> {
         let enriched = self.enrich_event(event);
         self.logger.log(&enriched)
     }
@@ -537,7 +539,7 @@ impl<'a> AuditTrace<'a> {
         &self,
         event: &AuditEvent,
         actor_signer: &SigningKey,
-    ) -> Result<Option<SignedAuditEntry>, ScoreError> {
+    ) -> Result<Option<SignedAuditEntry>, LogatoError> {
         let enriched = self.enrich_event(event);
         self.logger.log_signed_by(&enriched, actor_signer)
     }
@@ -578,7 +580,7 @@ impl<'a> AuditTrace<'a> {
         severity: AuditSeverity,
         bookend: SpanBookend,
         attr: Option<(&str, String)>,
-    ) -> Result<Option<SignedAuditEntry>, ScoreError> {
+    ) -> Result<Option<SignedAuditEntry>, LogatoError> {
         if self.closed {
             return Ok(None);
         }
@@ -593,7 +595,7 @@ impl<'a> AuditTrace<'a> {
                 Ok(Some(entry))
             }
             Err(err) => {
-                self.closed = matches!(err, ScoreError::PartialWrite { .. });
+                self.closed = matches!(err, LogatoError::PartialWrite { .. });
                 Err(err)
             }
         }
@@ -604,13 +606,13 @@ impl<'a> AuditTrace<'a> {
     /// Returns `Ok(None)` for a suppressed span. If the bookend cannot be written the handle is
     /// consumed anyway and its drop records `<name>.abandoned` on a best-effort basis; use
     /// [`Self::try_finish`] to keep the handle and retry instead.
-    pub fn finish(mut self) -> Result<Option<SignedAuditEntry>, ScoreError> {
+    pub fn finish(mut self) -> Result<Option<SignedAuditEntry>, LogatoError> {
         self.try_finish()
     }
 
     /// Like [`Self::finish`], but borrows the handle so a failed write can be retried. Once it
     /// succeeds the span is closed and further closing calls return `Ok(None)`.
-    pub fn try_finish(&mut self) -> Result<Option<SignedAuditEntry>, ScoreError> {
+    pub fn try_finish(&mut self) -> Result<Option<SignedAuditEntry>, LogatoError> {
         self.close(self.severity, SpanBookend::Completed, None)
     }
 
@@ -624,7 +626,7 @@ impl<'a> AuditTrace<'a> {
     pub fn fail(
         mut self,
         reason: impl Into<String>,
-    ) -> Result<Option<SignedAuditEntry>, ScoreError> {
+    ) -> Result<Option<SignedAuditEntry>, LogatoError> {
         self.try_fail(reason)
     }
 
@@ -632,7 +634,7 @@ impl<'a> AuditTrace<'a> {
     pub fn try_fail(
         &mut self,
         reason: impl Into<String>,
-    ) -> Result<Option<SignedAuditEntry>, ScoreError> {
+    ) -> Result<Option<SignedAuditEntry>, LogatoError> {
         let reason = truncate_with_marker(&reason.into(), MAX_TRACE_FAILURE_REASON_BYTES);
         self.close(
             AuditSeverity::Warning,
@@ -646,14 +648,14 @@ impl<'a> AuditTrace<'a> {
     ///
     /// `code` must be 1 to [`MAX_TRACE_FAILURE_CODE_BYTES`] bytes of ASCII letters, digits, `_`,
     /// `-`, `.` or `:`; anything else is rejected so free-form text cannot slip through.
-    pub fn fail_with_code(mut self, code: &str) -> Result<Option<SignedAuditEntry>, ScoreError> {
+    pub fn fail_with_code(mut self, code: &str) -> Result<Option<SignedAuditEntry>, LogatoError> {
         let valid = !code.is_empty()
             && code.len() <= MAX_TRACE_FAILURE_CODE_BYTES
             && code
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'));
         if !valid {
-            return Err(ScoreError::Config(
+            return Err(LogatoError::Config(
                 "failure code must be a short ASCII identifier".to_owned(),
             ));
         }
@@ -670,7 +672,7 @@ impl<'a> AuditTrace<'a> {
     pub fn fail_critical(
         mut self,
         reason: impl Into<String>,
-    ) -> Result<Option<SignedAuditEntry>, ScoreError> {
+    ) -> Result<Option<SignedAuditEntry>, LogatoError> {
         let reason = truncate_with_marker(&reason.into(), MAX_TRACE_FAILURE_REASON_BYTES);
         self.close(
             AuditSeverity::Critical,
@@ -856,7 +858,7 @@ mod tests {
 
     const LOG: LogId = LogId::from_bytes([1; 32]);
 
-    fn record(seq: u64, event: AuditEvent) -> Result<AuditRecord, ScoreError> {
+    fn record(seq: u64, event: AuditEvent) -> Result<AuditRecord, LogatoError> {
         let entry = SignedAuditEntry::create(
             seq,
             LOG,
@@ -873,7 +875,7 @@ mod tests {
     }
 
     #[test]
-    fn later_successful_root_bookend_clears_failure_reason() -> Result<(), ScoreError> {
+    fn later_successful_root_bookend_clears_failure_reason() -> Result<(), LogatoError> {
         let root = TraceContext::new_root()?;
         let bookend = |kind: SpanBookend| {
             AuditEvent::new(AuditSeverity::Info, format!("job.{}", kind.suffix()))
@@ -884,12 +886,12 @@ mod tests {
             record(1, bookend(SpanBookend::Started))?,
             record(2, bookend(SpanBookend::Failed).with_attr("error", "boom"))?,
         ];
-        let failed = summarize_trace(&records).ok_or(ScoreError::InvalidEncoding)?;
+        let failed = summarize_trace(&records).ok_or(LogatoError::InvalidEncoding)?;
         assert_eq!(failed.status, TraceStatus::Failed);
         assert_eq!(failed.failure_reason.as_deref(), Some("boom"));
 
         records.push(record(3, bookend(SpanBookend::Completed))?);
-        let recovered = summarize_trace(&records).ok_or(ScoreError::InvalidEncoding)?;
+        let recovered = summarize_trace(&records).ok_or(LogatoError::InvalidEncoding)?;
         assert_eq!(recovered.status, TraceStatus::Completed);
         assert_eq!(recovered.failure_reason, None);
         assert_eq!(recovered.ended_at_ms, Some(300));

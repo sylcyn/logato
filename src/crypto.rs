@@ -9,11 +9,11 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use zeroize::Zeroizing;
 
-use crate::error::ScoreError;
+use crate::error::LogatoError;
 use crate::id::{KeyId, LogId};
 
-const KEY_ID_CONTEXT: &str = "score.v1.key-id";
-const PAYLOAD_KEY_CONTEXT: &str = "score.v1.payload-key";
+const KEY_ID_CONTEXT: &str = "logato.v1.key-id";
+const PAYLOAD_KEY_CONTEXT: &str = "logato.v1.payload-key";
 const NONCE_LEN: usize = 24;
 /// Key ID, nonce and key check in front of the ciphertext.
 const HEADER_LEN: usize = 16 + NONCE_LEN + 32;
@@ -29,10 +29,10 @@ pub fn same(a: &[u8; 32], b: &[u8; 32]) -> bool {
     blake3::Hash::from_bytes(*a) == blake3::Hash::from_bytes(*b)
 }
 
-pub fn random<const N: usize>() -> Result<[u8; N], ScoreError> {
+pub fn random<const N: usize>() -> Result<[u8; N], LogatoError> {
     let mut out = [0u8; N];
     getrandom::fill(&mut out)
-        .map_err(|_| ScoreError::Crypto("the system has no secure random numbers"))?;
+        .map_err(|_| LogatoError::Crypto("the system has no secure random numbers"))?;
     Ok(out)
 }
 
@@ -55,7 +55,7 @@ pub struct SigningKey {
 
 impl SigningKey {
     /// Creates a new random key.
-    pub fn generate() -> Result<Self, ScoreError> {
+    pub fn generate() -> Result<Self, LogatoError> {
         Ok(Self::from_seed(*Zeroizing::new(random()?)))
     }
 
@@ -112,10 +112,10 @@ impl VerifyingKey {
         key_id("signing", &self.0)
     }
 
-    pub(crate) fn verify(&self, message: &[u8], signature: &[u8; 64]) -> Result<(), ScoreError> {
+    pub(crate) fn verify(&self, message: &[u8], signature: &[u8; 64]) -> Result<(), LogatoError> {
         ed25519_compact::PublicKey::new(self.0)
             .verify(message, &ed25519_compact::Signature::new(*signature))
-            .map_err(|_| ScoreError::Crypto("the signature does not match"))
+            .map_err(|_| LogatoError::Crypto("the signature does not match"))
     }
 }
 
@@ -134,7 +134,7 @@ pub struct EncryptionKey {
 
 impl EncryptionKey {
     /// Creates a new random key.
-    pub fn generate() -> Result<Self, ScoreError> {
+    pub fn generate() -> Result<Self, LogatoError> {
         Ok(Self::from_bytes(*Zeroizing::new(random()?)))
     }
 
@@ -169,15 +169,15 @@ impl EncryptionKey {
     }
 
     /// Encrypts `plain` for entry `seq` of `log`. It opens nowhere else.
-    pub(crate) fn seal(&self, log: LogId, seq: u64, plain: &[u8]) -> Result<Vec<u8>, ScoreError> {
-        let len = u32::try_from(plain.len()).map_err(|_| ScoreError::InvalidEncoding)?;
+    pub(crate) fn seal(&self, log: LogId, seq: u64, plain: &[u8]) -> Result<Vec<u8>, LogatoError> {
+        let len = u32::try_from(plain.len()).map_err(|_| LogatoError::InvalidEncoding)?;
         let used = plain
             .len()
             .checked_add(4)
-            .ok_or(ScoreError::InvalidEncoding)?;
+            .ok_or(LogatoError::InvalidEncoding)?;
         let size = used
             .checked_next_multiple_of(BUCKET)
-            .ok_or(ScoreError::InvalidEncoding)?;
+            .ok_or(LogatoError::InvalidEncoding)?;
         let mut padded = Zeroizing::new(vec![0u8; size]);
         padded[..4].copy_from_slice(&len.to_be_bytes());
         padded[4..used].copy_from_slice(plain);
@@ -192,7 +192,7 @@ impl EncryptionKey {
                     aad: &place(log, seq),
                 },
             )
-            .map_err(|_| ScoreError::Crypto("encryption failed"))?;
+            .map_err(|_| LogatoError::Crypto("encryption failed"))?;
         let mut out = Vec::with_capacity(HEADER_LEN + sealed.len());
         out.extend_from_slice(self.key_id().as_bytes());
         out.extend_from_slice(&nonce);
@@ -206,8 +206,8 @@ impl EncryptionKey {
         log: LogId,
         seq: u64,
         sealed: &[u8],
-    ) -> Result<Zeroizing<Vec<u8>>, ScoreError> {
-        const FAILED: ScoreError = ScoreError::Crypto("wrong key or damaged payload");
+    ) -> Result<Zeroizing<Vec<u8>>, LogatoError> {
+        const FAILED: LogatoError = LogatoError::Crypto("wrong key or damaged payload");
         let (id, rest) = sealed.split_first_chunk::<16>().ok_or(FAILED)?;
         let (nonce, rest) = rest.split_first_chunk::<NONCE_LEN>().ok_or(FAILED)?;
         let (check, body) = rest.split_first_chunk::<32>().ok_or(FAILED)?;
@@ -259,7 +259,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn payloads_open_only_with_their_key_and_in_their_place() -> Result<(), ScoreError> {
+    fn payloads_open_only_with_their_key_and_in_their_place() -> Result<(), LogatoError> {
         let (key, log) = (EncryptionKey::generate()?, LogId::named("a"));
         for len in [0, 1, 251, 252, 253, 5000] {
             let plain = vec![7u8; len];
@@ -282,7 +282,7 @@ mod tests {
 
     /// RFC 8032, test 1.
     #[test]
-    fn signatures_match_the_published_vector() -> Result<(), ScoreError> {
+    fn signatures_match_the_published_vector() -> Result<(), LogatoError> {
         let hex = |s: &str| LogId::from_hex(s).map(|id| *id.as_bytes());
         let key = SigningKey::from_seed(hex(
             "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",

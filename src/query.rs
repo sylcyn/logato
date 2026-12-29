@@ -2,7 +2,7 @@
 
 use crate::crypto::{EncryptionKey, VerifyingKey};
 use crate::domain::{AuditEvent, AuditPayloadMode, AuditSeverity, SignedAuditEntry};
-use crate::error::ScoreError;
+use crate::error::LogatoError;
 use crate::id::{KeyId, LogId, SpanId, TraceId, UserId};
 use crate::retention::load_verified_bundles;
 use crate::sinks::{ColdBundleStore, HotAuditStore};
@@ -231,7 +231,7 @@ impl<'a, H: HotAuditStore> AuditQuery<'a, H> {
             || self.parent_span_id.is_some()
     }
 
-    fn evaluate(&self, entry: SignedAuditEntry) -> Result<Outcome, ScoreError> {
+    fn evaluate(&self, entry: SignedAuditEntry) -> Result<Outcome, LogatoError> {
         if self.min_severity.is_some_and(|min| entry.severity < min)
             || self.since_ms.is_some_and(|min| entry.timestamp_ms < min)
             || self.until_ms.is_some_and(|max| entry.timestamp_ms > max)
@@ -244,9 +244,9 @@ impl<'a, H: HotAuditStore> AuditQuery<'a, H> {
         let event = if has_event_filter || self.decryption_key.is_some() {
             match entry.open_event(self.decryption_key) {
                 Ok(ev) => Some(ev),
-                Err(ScoreError::Config(_)) if !has_event_filter => None,
+                Err(LogatoError::Config(_)) if !has_event_filter => None,
                 // An event filter over encrypted entries without a key is a caller mistake.
-                Err(err @ ScoreError::Config(_)) => return Err(err),
+                Err(err @ LogatoError::Config(_)) => return Err(err),
                 Err(_) => return Ok(Outcome::Unreadable),
             }
         } else if entry.payload_mode == AuditPayloadMode::PlaintextOptIn {
@@ -280,7 +280,7 @@ impl<'a, H: HotAuditStore> AuditQuery<'a, H> {
     }
 
     /// Examines one entry; returns `false` when the scan must stop.
-    fn consider(&self, entry: SignedAuditEntry, scan: &mut Scan) -> Result<bool, ScoreError> {
+    fn consider(&self, entry: SignedAuditEntry, scan: &mut Scan) -> Result<bool, LogatoError> {
         // Cold and hot storage can briefly hold the same entry; each is examined once.
         if scan.last_seq.is_some_and(|last| {
             if self.descending {
@@ -314,7 +314,7 @@ impl<'a, H: HotAuditStore> AuditQuery<'a, H> {
         Ok(true)
     }
 
-    fn scan_hot(&self, mut from_seq: u64, scan: &mut Scan) -> Result<bool, ScoreError> {
+    fn scan_hot(&self, mut from_seq: u64, scan: &mut Scan) -> Result<bool, LogatoError> {
         let mut to_seq = u64::MAX;
         loop {
             let page = self.store.list_entries_range(
@@ -355,8 +355,8 @@ impl<'a, H: HotAuditStore> AuditQuery<'a, H> {
     ///
     /// An entry whose payload cannot be opened is skipped and counted, not treated as an error.
     /// The one exception is an event filter used without a decryption key over encrypted
-    /// entries, which fails with [`ScoreError::Config`].
-    pub fn run(self) -> Result<AuditQueryResult, ScoreError> {
+    /// entries, which fails with [`LogatoError::Config`].
+    pub fn run(self) -> Result<AuditQueryResult, LogatoError> {
         let mut scan = Scan {
             result: AuditQueryResult::default(),
             to_skip: self.skip,
@@ -409,10 +409,10 @@ impl<'a, H: HotAuditStore> AuditQuery<'a, H> {
     /// Fails if the search reached its limit ([`Self::max_scan`]) before the end, so a short
     /// answer is never mistaken for a full one. Entries that cannot be opened are left out:
     /// [`Self::run`] counts them and also returns partial results.
-    pub fn to_vec(self) -> Result<Vec<AuditRecord>, ScoreError> {
+    pub fn to_vec(self) -> Result<Vec<AuditRecord>, LogatoError> {
         let result = self.run()?;
         if result.truncated {
-            return Err(ScoreError::Config(format!(
+            return Err(LogatoError::Config(format!(
                 "the search stopped after {} entries: narrow it, raise max_scan(...) or use run()",
                 result.scanned_entries
             )));
@@ -421,19 +421,19 @@ impl<'a, H: HotAuditStore> AuditQuery<'a, H> {
     }
 
     /// Returns the first matching [`AuditRecord`], or `Ok(None)`.
-    pub fn first_or_default(self) -> Result<Option<AuditRecord>, ScoreError> {
+    pub fn first_or_default(self) -> Result<Option<AuditRecord>, LogatoError> {
         Ok(self.take(1).to_vec()?.into_iter().next())
     }
 
     /// Counts all matching entries (ignoring `skip`/`take`).
-    pub fn count(mut self) -> Result<usize, ScoreError> {
+    pub fn count(mut self) -> Result<usize, LogatoError> {
         self.skip = 0;
         self.take = None;
         Ok(self.to_vec()?.len())
     }
 
     /// Returns `true` if at least one entry matches the query.
-    pub fn any(self) -> Result<bool, ScoreError> {
+    pub fn any(self) -> Result<bool, LogatoError> {
         Ok(self.first_or_default()?.is_some())
     }
 
@@ -442,7 +442,7 @@ impl<'a, H: HotAuditStore> AuditQuery<'a, H> {
     /// Entries already compacted out of hot storage are only included when
     /// [`Self::with_cold_bundles`] was used; [`TraceSummary::possibly_incomplete`] is set when
     /// the root span's start was not found or the scan could not cover everything.
-    pub fn trace_summary(mut self, trace_id: TraceId) -> Result<Option<TraceSummary>, ScoreError> {
+    pub fn trace_summary(mut self, trace_id: TraceId) -> Result<Option<TraceSummary>, LogatoError> {
         self.trace_id = Some(trace_id);
         self.descending = false;
         self.skip = 0;

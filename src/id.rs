@@ -2,22 +2,22 @@
 
 use core::fmt;
 
-use crate::error::ScoreError;
+use crate::error::LogatoError;
 
 fn write_hex(bytes: &[u8], f: &mut fmt::Formatter<'_>) -> fmt::Result {
     bytes.iter().try_for_each(|b| write!(f, "{b:02x}"))
 }
 
-fn parse_hex<const N: usize>(hex: &str) -> Result<[u8; N], ScoreError> {
+fn parse_hex<const N: usize>(hex: &str) -> Result<[u8; N], LogatoError> {
     let (pairs, rest) = hex.as_bytes().as_chunks::<2>();
     if pairs.len() != N || !rest.is_empty() {
-        return Err(ScoreError::InvalidEncoding);
+        return Err(LogatoError::InvalidEncoding);
     }
-    let digit = |b: u8| (b as char).to_digit(16).ok_or(ScoreError::InvalidEncoding);
+    let digit = |b: u8| (b as char).to_digit(16).ok_or(LogatoError::InvalidEncoding);
     let mut out = [0u8; N];
     for (slot, [high, low]) in out.iter_mut().zip(pairs) {
         *slot = u8::try_from(digit(*high)? << 4 | digit(*low)?)
-            .map_err(|_| ScoreError::InvalidEncoding)?;
+            .map_err(|_| LogatoError::InvalidEncoding)?;
     }
     Ok(out)
 }
@@ -40,7 +40,7 @@ macro_rules! define_id {
             }
 
             /// Parses the hexadecimal form that `Display` writes.
-            pub fn from_hex(hex: &str) -> Result<Self, ScoreError> {
+            pub fn from_hex(hex: &str) -> Result<Self, LogatoError> {
                 parse_hex(hex).map(Self)
             }
 
@@ -95,7 +95,7 @@ impl LogId {
     /// The identifier for a log name. The same name always gives the same identifier.
     #[must_use]
     pub fn named(name: &str) -> Self {
-        Self(blake3::derive_key("score.v1.log-name", name.as_bytes()))
+        Self(blake3::derive_key("logato.v1.log-name", name.as_bytes()))
     }
 }
 
@@ -104,7 +104,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hex_round_trips_and_rejects_anything_else() -> Result<(), ScoreError> {
+    fn hex_round_trips_and_rejects_anything_else() -> Result<(), LogatoError> {
         let id = UserId::from_bytes(*b"\x00\x01\x7f\x80\xffabcdefghijk");
         assert_eq!(id.to_string().len(), 32);
         assert_eq!(UserId::from_hex(&id.to_string())?, id);
@@ -117,7 +117,7 @@ mod tests {
             &"g".repeat(32),
             &"é".repeat(16),
         ] {
-            assert_eq!(UserId::from_hex(bad), Err(ScoreError::InvalidEncoding));
+            assert_eq!(UserId::from_hex(bad), Err(LogatoError::InvalidEncoding));
         }
         Ok(())
     }

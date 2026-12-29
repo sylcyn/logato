@@ -3,13 +3,13 @@
 //! All integers are encoded in big-endian byte order with explicit type tags and
 //! bounded lengths so every value maps to a single unambiguous byte sequence.
 
-use crate::error::ScoreError;
+use crate::error::LogatoError;
 
-/// The bytes are not something Score writes, or a value is too long to write.
+/// The bytes are not something Logato writes, or a value is too long to write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Malformed;
 
-impl From<Malformed> for ScoreError {
+impl From<Malformed> for LogatoError {
     fn from(_: Malformed) -> Self {
         Self::InvalidEncoding
     }

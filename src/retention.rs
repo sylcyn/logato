@@ -1,5 +1,5 @@
 //! Tiered retention & compaction policy (`Hot -> Weekly/Monthly Cold Bundles -> Hard Expiry`
-//! plus opt-in signed range thinning) for `score`.
+//! plus opt-in signed range thinning) for `logato`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -8,7 +8,7 @@ use crate::domain::{
     AuditBundle, AuditCheckpoint, PrunedRangeSummary, SignedAuditEntry, verify_audit_chain,
     verify_bundle_continuity,
 };
-use crate::error::ScoreError;
+use crate::error::LogatoError;
 use crate::id::{KeyId, LogId};
 use crate::sinks::{ColdBundleStore, HotAuditStore};
 
@@ -88,7 +88,7 @@ impl RetentionPolicyBuilder {
     }
 }
 
-/// Configurable tiered retention policy for `score`.
+/// Configurable tiered retention policy for `logato`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetentionPolicy {
     /// Minimum age (days) before entries leave hot storage.
@@ -166,7 +166,7 @@ pub fn load_verified_bundles<C: ColdBundleStore + ?Sized>(
     cold: &C,
     log_id: LogId,
     resolve_vk: impl Fn(KeyId) -> Option<VerifyingKey>,
-) -> Result<VerifiedBundles, ScoreError> {
+) -> Result<VerifiedBundles, LogatoError> {
     let (listed, unreadable) = cold.list_readable_bundles(log_id)?;
     let mut out = VerifiedBundles {
         unreadable,
@@ -195,7 +195,7 @@ pub fn execute_retention<H: HotAuditStore, C: ColdBundleStore>(
     cold: &C,
     signer: &SigningKey,
     now_ms: u64,
-) -> Result<RetentionReport, ScoreError> {
+) -> Result<RetentionReport, LogatoError> {
     execute_retention_with_keys(policy, log_id, hot, cold, signer, |_| None, now_ms)
 }
 
@@ -205,7 +205,7 @@ fn recover_covered_hot_entries<H: HotAuditStore>(
     hot: &H,
     checkpoint: &AuditCheckpoint,
     hot_entries: &mut Vec<SignedAuditEntry>,
-) -> Result<usize, ScoreError> {
+) -> Result<usize, LogatoError> {
     let covered = hot_entries
         .iter()
         .take_while(|e| e.seq <= checkpoint.end_seq)
@@ -217,7 +217,7 @@ fn recover_covered_hot_entries<H: HotAuditStore>(
         .iter()
         .any(|e| e.seq == checkpoint.end_seq && !same(&e.entry_hash, &checkpoint.end_hash))
     {
-        return Err(ScoreError::ChainIntegrityViolation(format!(
+        return Err(LogatoError::ChainIntegrityViolation(format!(
             "hot entry {} conflicts with the signed checkpoint",
             checkpoint.end_seq
         )));
@@ -245,7 +245,7 @@ pub fn execute_retention_with_keys<H: HotAuditStore, C: ColdBundleStore>(
     signer: &SigningKey,
     resolve_vk: impl Fn(KeyId) -> Option<VerifyingKey>,
     now_ms: u64,
-) -> Result<RetentionReport, ScoreError> {
+) -> Result<RetentionReport, LogatoError> {
     let mut report = RetentionReport::default();
     let own_vk = signer.verifying_key();
     let resolve = |kid: KeyId| {
@@ -271,7 +271,7 @@ pub fn execute_retention_with_keys<H: HotAuditStore, C: ColdBundleStore>(
     let mut hot_entries = hot.list_entries(log_id)?;
     if let Some(cp) = &checkpoint {
         let cp_vk = resolve(cp.signer_key_id).ok_or_else(|| {
-            ScoreError::ChainIntegrityViolation("unknown checkpoint signing key".to_owned())
+            LogatoError::ChainIntegrityViolation("unknown checkpoint signing key".to_owned())
         })?;
         cp.verify(&cp_vk)?;
         report.recovered_hot_entries = recover_covered_hot_entries(hot, cp, &mut hot_entries)?;
@@ -421,7 +421,7 @@ mod tests {
     use crate::domain::AuditEvent;
 
     #[test]
-    fn a_large_window_is_split() -> Result<(), ScoreError> {
+    fn a_large_window_is_split() -> Result<(), LogatoError> {
         let signer = SigningKey::from_seed([1; 32]);
         let log = LogId::from_bytes([1; 32]);
         let entries = [10, 11, 12, 25]

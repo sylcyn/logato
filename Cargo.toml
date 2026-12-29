@@ -1,17 +1,17 @@
 [package]
-name = "score"
+name = "logato"
 description = "An encrypted, tamper-evident audit log for Rust applications, stored in a local SQLite file."
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.1"
 license = "Apache-2.0"
-repository = "https://github.com/sylcyn/score"
+repository = "https://github.com/sylcyn/logato"
 readme = "README.md"
 publish = false
 
 [features]
 default = ["sqlite"]
-# The `Score` front door and `SqliteAuditSink`.
+# The `Logato` front door and `SqliteAuditSink`.
 sqlite = ["dep:rusqlite"]
 # Reads `Settings` from JSON, TOML and other formats that `serde` supports.
 serde = ["dep:serde"]

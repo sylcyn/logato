@@ -8,10 +8,10 @@ use crate::domain::{
     AuditBundle, AuditCheckpoint, AuditPayloadMode, AuditSeverity, PrunedRangeSummary,
     SignedAuditEntry,
 };
-use crate::error::ScoreError;
+use crate::error::LogatoError;
 use crate::id::LogId;
 
-/// Pluggable sink receiving every signed audit entry produced by [`crate::ScoreLogger`].
+/// Pluggable sink receiving every signed audit entry produced by [`crate::AuditLogger`].
 pub trait AuditSink: Send + Sync {
     /// Opt in only when success acknowledges final acceptance, including
     /// persistence for durable stores. Background queues cannot opt in.
@@ -20,7 +20,7 @@ pub trait AuditSink: Send + Sync {
     }
 
     /// Persists or emits one newly signed [`SignedAuditEntry`].
-    fn write_entry(&self, entry: &SignedAuditEntry) -> Result<(), ScoreError>;
+    fn write_entry(&self, entry: &SignedAuditEntry) -> Result<(), LogatoError>;
 }
 
 /// Queryable, compactable audit storage implemented by [`MemoryAuditSink`].
@@ -30,27 +30,27 @@ pub trait AuditSink: Send + Sync {
 )]
 pub trait HotAuditStore: AuditSink {
     /// Returns the latest `(seq, entry_hash)` tip for `(log_id)` (`(0, [0; 32])` if empty).
-    fn latest_tip(&self, log_id: LogId) -> Result<(u64, [u8; 32]), ScoreError>;
+    fn latest_tip(&self, log_id: LogId) -> Result<(u64, [u8; 32]), LogatoError>;
     /// Lists all active hot entries for `(log_id)` ordered by `seq ASC`.
-    fn list_entries(&self, log_id: LogId) -> Result<Vec<SignedAuditEntry>, ScoreError>;
+    fn list_entries(&self, log_id: LogId) -> Result<Vec<SignedAuditEntry>, LogatoError>;
     /// Deletes hot entries with `seq <= up_to_seq` after they have been archived into cold bundles.
-    fn delete_entries_up_to(&self, log_id: LogId, up_to_seq: u64) -> Result<usize, ScoreError>;
+    fn delete_entries_up_to(&self, log_id: LogId, up_to_seq: u64) -> Result<usize, LogatoError>;
     /// Persists the latest signed compaction [`AuditCheckpoint`]. Must fail if the stored one
     /// already covers more entries.
-    fn save_checkpoint(&self, checkpoint: &AuditCheckpoint) -> Result<(), ScoreError>;
+    fn save_checkpoint(&self, checkpoint: &AuditCheckpoint) -> Result<(), LogatoError>;
     /// Retrieves the latest signed compaction [`AuditCheckpoint`] for `(log_id)`.
-    fn latest_checkpoint(&self, log_id: LogId) -> Result<Option<AuditCheckpoint>, ScoreError>;
+    fn latest_checkpoint(&self, log_id: LogId) -> Result<Option<AuditCheckpoint>, LogatoError>;
     /// Persists a signed [`PrunedRangeSummary`] attestation created by opt-in range thinning.
-    fn save_pruned_summary(&self, summary: &PrunedRangeSummary) -> Result<(), ScoreError>;
+    fn save_pruned_summary(&self, summary: &PrunedRangeSummary) -> Result<(), LogatoError>;
     /// Lists all signed [`PrunedRangeSummary`] attestations for `(log_id)`.
-    fn list_pruned_summaries(&self, log_id: LogId) -> Result<Vec<PrunedRangeSummary>, ScoreError>;
+    fn list_pruned_summaries(&self, log_id: LogId) -> Result<Vec<PrunedRangeSummary>, LogatoError>;
 
     /// Persists `checkpoint` and deletes every hot entry with `seq <= checkpoint.end_seq` as one
     /// atomic step, returning the number of entries deleted.
     ///
     /// The provided implementation performs the two writes one after the other and is therefore
     /// not crash-atomic; stores backed by a transactional engine should override it.
-    fn commit_checkpoint(&self, checkpoint: &AuditCheckpoint) -> Result<usize, ScoreError> {
+    fn commit_checkpoint(&self, checkpoint: &AuditCheckpoint) -> Result<usize, LogatoError> {
         self.save_checkpoint(checkpoint)?;
         self.delete_entries_up_to(checkpoint.log_id, checkpoint.end_seq)
     }
@@ -67,7 +67,7 @@ pub trait HotAuditStore: AuditSink {
         to_seq: u64,
         descending: bool,
         limit: usize,
-    ) -> Result<Vec<SignedAuditEntry>, ScoreError> {
+    ) -> Result<Vec<SignedAuditEntry>, LogatoError> {
         let in_range = self
             .list_entries(log_id)?
             .into_iter()
@@ -83,13 +83,13 @@ pub trait HotAuditStore: AuditSink {
 /// Pluggable cold-archive store holding compacted weekly/monthly [`AuditBundle`]s.
 pub trait ColdBundleStore: Send + Sync {
     /// Stores an immutable cold [`AuditBundle`].
-    fn put_bundle(&self, bundle: &AuditBundle) -> Result<(), ScoreError>;
+    fn put_bundle(&self, bundle: &AuditBundle) -> Result<(), LogatoError>;
     /// Lists all cold [`AuditBundle`]s for `(log_id)` ordered by `from_seq ASC`.
     ///
     /// The returned bundles are **unverified**: they are whatever the archive currently holds.
     /// Call [`AuditBundle::verify_with`] on each one, or use
     /// [`crate::retention::load_verified_bundles`], before trusting any field.
-    fn list_bundles(&self, log_id: LogId) -> Result<Vec<AuditBundle>, ScoreError>;
+    fn list_bundles(&self, log_id: LogId) -> Result<Vec<AuditBundle>, LogatoError>;
     /// Like [`Self::list_bundles`], but skips archive items that cannot be read as a bundle instead
     /// of failing, returning the (still unverified) readable bundles together with the number of
     /// items skipped. A skipped item cannot be attributed to a log, so it is counted for every
@@ -97,11 +97,11 @@ pub trait ColdBundleStore: Send + Sync {
     fn list_readable_bundles(
         &self,
         log_id: LogId,
-    ) -> Result<(Vec<AuditBundle>, usize), ScoreError> {
+    ) -> Result<(Vec<AuditBundle>, usize), LogatoError> {
         Ok((self.list_bundles(log_id)?, 0))
     }
     /// Permanently deletes a cold [`AuditBundle`] by its `bundle_hash`.
-    fn delete_bundle(&self, bundle_hash: [u8; 32]) -> Result<bool, ScoreError>;
+    fn delete_bundle(&self, bundle_hash: [u8; 32]) -> Result<bool, LogatoError>;
 }
 
 #[derive(Default)]
@@ -112,7 +112,7 @@ struct MemoryHotState {
 }
 
 impl MemoryHotState {
-    fn set_checkpoint(&mut self, new: &AuditCheckpoint) -> Result<(), ScoreError> {
+    fn set_checkpoint(&mut self, new: &AuditCheckpoint) -> Result<(), LogatoError> {
         if self
             .checkpoints
             .get(&new.log_id)
@@ -125,14 +125,14 @@ impl MemoryHotState {
     }
 }
 
-fn stale_entry(seq: u64) -> ScoreError {
-    ScoreError::ChainIntegrityViolation(format!(
+fn stale_entry(seq: u64) -> LogatoError {
+    LogatoError::ChainIntegrityViolation(format!(
         "entry {seq} was already written: the log is open somewhere else"
     ))
 }
 
-fn stale_checkpoint() -> ScoreError {
-    ScoreError::Storage("another compaction of this log finished first".to_owned())
+fn stale_checkpoint() -> LogatoError {
+    LogatoError::Storage("another compaction of this log finished first".to_owned())
 }
 
 /// Thread-safe in-memory [`HotAuditStore`] & [`AuditSink`] (works on native and `wasm32`).
@@ -153,11 +153,11 @@ impl AuditSink for MemoryAuditSink {
         true
     }
 
-    fn write_entry(&self, entry: &SignedAuditEntry) -> Result<(), ScoreError> {
+    fn write_entry(&self, entry: &SignedAuditEntry) -> Result<(), LogatoError> {
         let mut s = self
             .state
             .write()
-            .map_err(|_| ScoreError::Storage("audit memory lock poisoned".to_owned()))?;
+            .map_err(|_| LogatoError::Storage("audit memory lock poisoned".to_owned()))?;
         let key = (entry.log_id, entry.seq);
         if s.entries.contains_key(&key) {
             return Err(stale_entry(entry.seq));
@@ -174,11 +174,11 @@ impl AuditSink for MemoryAuditSink {
 }
 
 impl HotAuditStore for MemoryAuditSink {
-    fn latest_tip(&self, log_id: LogId) -> Result<(u64, [u8; 32]), ScoreError> {
+    fn latest_tip(&self, log_id: LogId) -> Result<(u64, [u8; 32]), LogatoError> {
         let s = self
             .state
             .read()
-            .map_err(|_| ScoreError::Storage("audit memory lock poisoned".to_owned()))?;
+            .map_err(|_| LogatoError::Storage("audit memory lock poisoned".to_owned()))?;
         if let Some(last) = s
             .entries
             .iter()
@@ -194,11 +194,11 @@ impl HotAuditStore for MemoryAuditSink {
         Ok((0, [0u8; 32]))
     }
 
-    fn list_entries(&self, log_id: LogId) -> Result<Vec<SignedAuditEntry>, ScoreError> {
+    fn list_entries(&self, log_id: LogId) -> Result<Vec<SignedAuditEntry>, LogatoError> {
         let s = self
             .state
             .read()
-            .map_err(|_| ScoreError::Storage("audit memory lock poisoned".to_owned()))?;
+            .map_err(|_| LogatoError::Storage("audit memory lock poisoned".to_owned()))?;
         Ok(s.entries
             .iter()
             .filter(|((log, _), _)| *log == log_id)
@@ -206,39 +206,39 @@ impl HotAuditStore for MemoryAuditSink {
             .collect())
     }
 
-    fn delete_entries_up_to(&self, log_id: LogId, up_to_seq: u64) -> Result<usize, ScoreError> {
+    fn delete_entries_up_to(&self, log_id: LogId, up_to_seq: u64) -> Result<usize, LogatoError> {
         let mut s = self
             .state
             .write()
-            .map_err(|_| ScoreError::Storage("audit memory lock poisoned".to_owned()))?;
+            .map_err(|_| LogatoError::Storage("audit memory lock poisoned".to_owned()))?;
         let before = s.entries.len();
         s.entries
             .retain(|(log, seq), _| !(*log == log_id && *seq <= up_to_seq));
         Ok(before - s.entries.len())
     }
 
-    fn save_checkpoint(&self, checkpoint: &AuditCheckpoint) -> Result<(), ScoreError> {
+    fn save_checkpoint(&self, checkpoint: &AuditCheckpoint) -> Result<(), LogatoError> {
         let mut s = self
             .state
             .write()
-            .map_err(|_| ScoreError::Storage("audit memory lock poisoned".to_owned()))?;
+            .map_err(|_| LogatoError::Storage("audit memory lock poisoned".to_owned()))?;
         s.set_checkpoint(checkpoint)?;
         Ok(())
     }
 
-    fn latest_checkpoint(&self, log_id: LogId) -> Result<Option<AuditCheckpoint>, ScoreError> {
+    fn latest_checkpoint(&self, log_id: LogId) -> Result<Option<AuditCheckpoint>, LogatoError> {
         let s = self
             .state
             .read()
-            .map_err(|_| ScoreError::Storage("audit memory lock poisoned".to_owned()))?;
+            .map_err(|_| LogatoError::Storage("audit memory lock poisoned".to_owned()))?;
         Ok(s.checkpoints.get(&(log_id)).cloned())
     }
 
-    fn save_pruned_summary(&self, summary: &PrunedRangeSummary) -> Result<(), ScoreError> {
+    fn save_pruned_summary(&self, summary: &PrunedRangeSummary) -> Result<(), LogatoError> {
         let mut s = self
             .state
             .write()
-            .map_err(|_| ScoreError::Storage("audit memory lock poisoned".to_owned()))?;
+            .map_err(|_| LogatoError::Storage("audit memory lock poisoned".to_owned()))?;
         s.pruned
             .entry(summary.log_id)
             .or_default()
@@ -246,19 +246,19 @@ impl HotAuditStore for MemoryAuditSink {
         Ok(())
     }
 
-    fn list_pruned_summaries(&self, log_id: LogId) -> Result<Vec<PrunedRangeSummary>, ScoreError> {
+    fn list_pruned_summaries(&self, log_id: LogId) -> Result<Vec<PrunedRangeSummary>, LogatoError> {
         let s = self
             .state
             .read()
-            .map_err(|_| ScoreError::Storage("audit memory lock poisoned".to_owned()))?;
+            .map_err(|_| LogatoError::Storage("audit memory lock poisoned".to_owned()))?;
         Ok(s.pruned.get(&(log_id)).cloned().unwrap_or_default())
     }
 
-    fn commit_checkpoint(&self, checkpoint: &AuditCheckpoint) -> Result<usize, ScoreError> {
+    fn commit_checkpoint(&self, checkpoint: &AuditCheckpoint) -> Result<usize, LogatoError> {
         let mut s = self
             .state
             .write()
-            .map_err(|_| ScoreError::Storage("audit memory lock poisoned".to_owned()))?;
+            .map_err(|_| LogatoError::Storage("audit memory lock poisoned".to_owned()))?;
         let (log_id, end_seq) = (checkpoint.log_id, checkpoint.end_seq);
         s.set_checkpoint(checkpoint)?;
         let before = s.entries.len();
@@ -274,14 +274,14 @@ impl HotAuditStore for MemoryAuditSink {
         to_seq: u64,
         descending: bool,
         limit: usize,
-    ) -> Result<Vec<SignedAuditEntry>, ScoreError> {
+    ) -> Result<Vec<SignedAuditEntry>, LogatoError> {
         if from_seq > to_seq {
             return Ok(Vec::new());
         }
         let s = self
             .state
             .read()
-            .map_err(|_| ScoreError::Storage("audit memory lock poisoned".to_owned()))?;
+            .map_err(|_| LogatoError::Storage("audit memory lock poisoned".to_owned()))?;
         let range = s
             .entries
             .range((log_id, from_seq)..=(log_id, to_seq))
@@ -308,20 +308,20 @@ impl MemoryColdBundleStore {
 }
 
 impl ColdBundleStore for MemoryColdBundleStore {
-    fn put_bundle(&self, bundle: &AuditBundle) -> Result<(), ScoreError> {
+    fn put_bundle(&self, bundle: &AuditBundle) -> Result<(), LogatoError> {
         let mut map = self
             .bundles
             .write()
-            .map_err(|_| ScoreError::Storage("cold bundle lock poisoned".to_owned()))?;
+            .map_err(|_| LogatoError::Storage("cold bundle lock poisoned".to_owned()))?;
         map.insert(bundle.bundle_hash, bundle.clone());
         Ok(())
     }
 
-    fn list_bundles(&self, log_id: LogId) -> Result<Vec<AuditBundle>, ScoreError> {
+    fn list_bundles(&self, log_id: LogId) -> Result<Vec<AuditBundle>, LogatoError> {
         let map = self
             .bundles
             .read()
-            .map_err(|_| ScoreError::Storage("cold bundle lock poisoned".to_owned()))?;
+            .map_err(|_| LogatoError::Storage("cold bundle lock poisoned".to_owned()))?;
         let mut out: Vec<AuditBundle> = map
             .values()
             .filter(|b| b.log_id == log_id)
@@ -331,11 +331,11 @@ impl ColdBundleStore for MemoryColdBundleStore {
         Ok(out)
     }
 
-    fn delete_bundle(&self, bundle_hash: [u8; 32]) -> Result<bool, ScoreError> {
+    fn delete_bundle(&self, bundle_hash: [u8; 32]) -> Result<bool, LogatoError> {
         let mut map = self
             .bundles
             .write()
-            .map_err(|_| ScoreError::Storage("cold bundle lock poisoned".to_owned()))?;
+            .map_err(|_| LogatoError::Storage("cold bundle lock poisoned".to_owned()))?;
         Ok(map.remove(&bundle_hash).is_some())
     }
 }
@@ -344,7 +344,7 @@ impl ColdBundleStore for MemoryColdBundleStore {
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_BUNDLE_FILE: u64 = 256 * 1024 * 1024;
 
-/// Disk-backed [`ColdBundleStore`] writing immutable canonical `.scbd` archive files atomically
+/// Disk-backed [`ColdBundleStore`] writing immutable canonical `.lgbd` archive files atomically
 /// with owner-only OS permissions into a dedicated local directory.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct FileColdBundleStore {
@@ -355,10 +355,10 @@ pub struct FileColdBundleStore {
 impl FileColdBundleStore {
     /// Opens a cold-bundle archive directory at `dir`. If it is missing, creates one that only the
     /// current user can read.
-    pub fn open_dir(dir: impl AsRef<std::path::Path>) -> Result<Self, ScoreError> {
+    pub fn open_dir(dir: impl AsRef<std::path::Path>) -> Result<Self, LogatoError> {
         let path = dir.as_ref().to_path_buf();
         crate::files::create_private_dirs(&path)
-            .map_err(|e| ScoreError::Storage(format!("create cold bundle dir failed: {e}")))?;
+            .map_err(|e| LogatoError::Storage(format!("create cold bundle dir failed: {e}")))?;
         Ok(Self { dir: path })
     }
 
@@ -373,7 +373,7 @@ impl FileColdBundleStore {
             use core::fmt::Write as _;
             let _ = write!(&mut hex, "{b:02x}");
         }
-        self.dir.join(format!("bundle_{hex}.scbd"))
+        self.dir.join(format!("bundle_{hex}.lgbd"))
     }
 }
 
@@ -383,15 +383,16 @@ impl FileColdBundleStore {
         &self,
         log_id: LogId,
         skip_unreadable: bool,
-    ) -> Result<(Vec<AuditBundle>, usize), ScoreError> {
+    ) -> Result<(Vec<AuditBundle>, usize), LogatoError> {
         let entries = std::fs::read_dir(&self.dir)
-            .map_err(|e| ScoreError::Storage(format!("read cold bundle dir failed: {e}")))?;
+            .map_err(|e| LogatoError::Storage(format!("read cold bundle dir failed: {e}")))?;
         let mut out = Vec::new();
         let mut skipped = 0usize;
         for entry in entries {
-            let entry = entry
-                .map_err(|e| ScoreError::Storage(format!("iterate cold bundle dir failed: {e}")))?;
-            if entry.path().extension().and_then(|s| s.to_str()) != Some("scbd") {
+            let entry = entry.map_err(|e| {
+                LogatoError::Storage(format!("iterate cold bundle dir failed: {e}"))
+            })?;
+            if entry.path().extension().and_then(|s| s.to_str()) != Some("lgbd") {
                 continue;
             }
             let bundle = match self.read_bundle(&entry) {
@@ -410,11 +411,11 @@ impl FileColdBundleStore {
         Ok((out, skipped))
     }
 
-    fn read_bundle(&self, entry: &std::fs::DirEntry) -> Result<AuditBundle, ScoreError> {
+    fn read_bundle(&self, entry: &std::fs::DirEntry) -> Result<AuditBundle, LogatoError> {
         use std::io::Read as _;
         let failed =
-            |e: std::io::Error| ScoreError::Storage(format!("read cold bundle file failed: {e}"));
-        let refused = |why: &str| ScoreError::Storage(format!("cold bundle file {why}"));
+            |e: std::io::Error| LogatoError::Storage(format!("read cold bundle file failed: {e}"));
+        let refused = |why: &str| LogatoError::Storage(format!("cold bundle file {why}"));
         // A link is refused too: deleting it would leave the bundle itself behind.
         if !entry.file_type().map_err(failed)?.is_file() {
             return Err(refused("is not a regular file"));
@@ -439,36 +440,36 @@ impl FileColdBundleStore {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl ColdBundleStore for FileColdBundleStore {
-    fn put_bundle(&self, bundle: &AuditBundle) -> Result<(), ScoreError> {
+    fn put_bundle(&self, bundle: &AuditBundle) -> Result<(), LogatoError> {
         let bytes = bundle.to_canonical_bytes()?;
         if bytes.len() as u64 > MAX_BUNDLE_FILE {
-            return Err(ScoreError::Storage(
+            return Err(LogatoError::Storage(
                 "the cold bundle is too large to read back".to_owned(),
             ));
         }
         let final_path = self.bundle_path(&bundle.bundle_hash);
         crate::files::write_owner_only_file(&final_path, &bytes)
-            .map_err(|e| ScoreError::Storage(format!("write cold bundle file failed: {e}")))?;
+            .map_err(|e| LogatoError::Storage(format!("write cold bundle file failed: {e}")))?;
         Ok(())
     }
 
-    fn list_bundles(&self, log_id: LogId) -> Result<Vec<AuditBundle>, ScoreError> {
+    fn list_bundles(&self, log_id: LogId) -> Result<Vec<AuditBundle>, LogatoError> {
         Ok(self.scan_bundles(log_id, false)?.0)
     }
 
     fn list_readable_bundles(
         &self,
         log_id: LogId,
-    ) -> Result<(Vec<AuditBundle>, usize), ScoreError> {
+    ) -> Result<(Vec<AuditBundle>, usize), LogatoError> {
         self.scan_bundles(log_id, true)
     }
 
-    fn delete_bundle(&self, bundle_hash: [u8; 32]) -> Result<bool, ScoreError> {
+    fn delete_bundle(&self, bundle_hash: [u8; 32]) -> Result<bool, LogatoError> {
         let path = self.bundle_path(&bundle_hash);
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(ScoreError::Storage(format!(
+            Err(e) => Err(LogatoError::Storage(format!(
                 "delete cold bundle file failed: {e}"
             ))),
         }
@@ -515,7 +516,7 @@ impl ConsoleAuditSink {
 }
 
 impl AuditSink for ConsoleAuditSink {
-    fn write_entry(&self, entry: &SignedAuditEntry) -> Result<(), ScoreError> {
+    fn write_entry(&self, entry: &SignedAuditEntry) -> Result<(), LogatoError> {
         if entry.severity < self.min_severity {
             return Ok(());
         }
@@ -528,7 +529,7 @@ impl AuditSink for ConsoleAuditSink {
                 .map_or_else(|_| "<invalid plaintext>".to_owned(), |ev| ev.action),
         };
         let line = format!(
-            "[SCORE seq={} ts={} sev={:?} signer={}] {}",
+            "[LOGATO seq={} ts={} sev={:?} signer={}] {}",
             entry.seq, entry.timestamp_ms, entry.severity, entry.signer_key_id, detail
         );
         (self.sink_fn)(&line);
@@ -549,7 +550,7 @@ pub mod sqlite {
     use crate::id::KeyId;
 
     use super::{
-        AuditCheckpoint, AuditSink, HotAuditStore, LogId, PrunedRangeSummary, ScoreError,
+        AuditCheckpoint, AuditSink, HotAuditStore, LogId, LogatoError, PrunedRangeSummary,
         SignedAuditEntry, stale_checkpoint, stale_entry,
     };
 
@@ -557,14 +558,14 @@ pub mod sqlite {
     pub type SharedSqliteConnection = Arc<Mutex<Connection>>;
 
     const SCHEMA: &str = "
-CREATE TABLE score_audit_entries (
+CREATE TABLE logato_audit_entries (
     log_id BLOB NOT NULL,
     seq INTEGER NOT NULL,
     timestamp_ms INTEGER NOT NULL,
     entry_blob BLOB NOT NULL,
     PRIMARY KEY (log_id, seq)
 );
-CREATE TABLE score_audit_checkpoints (
+CREATE TABLE logato_audit_checkpoints (
     log_id BLOB NOT NULL PRIMARY KEY,
     end_seq INTEGER NOT NULL,
     end_hash BLOB NOT NULL,
@@ -573,7 +574,7 @@ CREATE TABLE score_audit_checkpoints (
     signer_key_id BLOB NOT NULL,
     signature BLOB NOT NULL
 );
-CREATE TABLE score_pruned_ranges (
+CREATE TABLE logato_pruned_ranges (
     log_id BLOB NOT NULL,
     from_seq INTEGER NOT NULL,
     to_seq INTEGER NOT NULL,
@@ -589,14 +590,14 @@ CREATE TABLE score_pruned_ranges (
 
     const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-    fn enable_secure_delete(conn: &Connection) -> Result<(), ScoreError> {
+    fn enable_secure_delete(conn: &Connection) -> Result<(), LogatoError> {
         let mode: i64 = conn
             .query_row("PRAGMA secure_delete = ON;", [], |row| row.get(0))
-            .map_err(|e| ScoreError::Storage(format!("enabling secure_delete failed: {e}")))?;
+            .map_err(|e| LogatoError::Storage(format!("enabling secure_delete failed: {e}")))?;
         if mode == 1 {
             Ok(())
         } else {
-            Err(ScoreError::Storage(format!(
+            Err(LogatoError::Storage(format!(
                 "secure_delete not enabled (sqlite reported mode {mode})"
             )))
         }
@@ -604,7 +605,7 @@ CREATE TABLE score_pruned_ranges (
 
     /// Settings for a connection that belongs to the log alone. `FULL` keeps an entry that was
     /// reported as written even if the power fails right after.
-    fn configure(conn: &Connection) -> Result<(), ScoreError> {
+    fn configure(conn: &Connection) -> Result<(), LogatoError> {
         let started = Instant::now();
         loop {
             // Switching to WAL can fail at once, without waiting, while another process does the
@@ -621,30 +622,30 @@ CREATE TABLE score_pruned_ranges (
         }
     }
 
-    fn prepare(conn: &mut Connection) -> Result<(), ScoreError> {
+    fn prepare(conn: &mut Connection) -> Result<(), LogatoError> {
         enable_secure_delete(conn)?;
         // Another process may be creating the same tables, so take the write lock first.
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_err)?;
-        tx.execute_batch("CREATE TABLE IF NOT EXISTS score_schema (checksum BLOB NOT NULL);")
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS logato_schema (checksum BLOB NOT NULL);")
             .map_err(map_err)?;
         let checksum = hash(SCHEMA.as_bytes());
         let existing: Option<Vec<u8>> = tx
-            .query_row("SELECT checksum FROM score_schema", [], |row| row.get(0))
+            .query_row("SELECT checksum FROM logato_schema", [], |row| row.get(0))
             .optional()
             .map_err(map_err)?;
         match existing {
             Some(found) if found == checksum => {}
             Some(_) => {
-                return Err(ScoreError::Storage(
-                    "this database was made by a different version of score".to_owned(),
+                return Err(LogatoError::Storage(
+                    "this database was made by a different version of logato".to_owned(),
                 ));
             }
             None => {
                 tx.execute_batch(SCHEMA).map_err(map_err)?;
                 tx.execute(
-                    "INSERT INTO score_schema (checksum) VALUES (?1)",
+                    "INSERT INTO logato_schema (checksum) VALUES (?1)",
                     params![checksum.as_slice()],
                 )
                 .map_err(map_err)?;
@@ -654,27 +655,27 @@ CREATE TABLE score_pruned_ranges (
     }
 
     #[allow(clippy::needless_pass_by_value)]
-    fn map_err(err: rusqlite::Error) -> ScoreError {
-        ScoreError::Storage(err.to_string())
+    fn map_err(err: rusqlite::Error) -> LogatoError {
+        LogatoError::Storage(err.to_string())
     }
 
-    fn to_arr<const N: usize>(bytes: &[u8]) -> Result<[u8; N], ScoreError> {
+    fn to_arr<const N: usize>(bytes: &[u8]) -> Result<[u8; N], LogatoError> {
         bytes
             .try_into()
-            .map_err(|_| ScoreError::Storage(format!("expected {N} bytes, got {}", bytes.len())))
+            .map_err(|_| LogatoError::Storage(format!("expected {N} bytes, got {}", bytes.len())))
     }
 
     /// SQLite orders numbers as signed, so a larger one would sort before every other.
-    fn int(value: u64) -> Result<i64, ScoreError> {
+    fn int(value: u64) -> Result<i64, LogatoError> {
         i64::try_from(value)
-            .map_err(|_| ScoreError::Storage(format!("{value} is too large for the database")))
+            .map_err(|_| LogatoError::Storage(format!("{value} is too large for the database")))
     }
 
-    fn upsert_checkpoint(conn: &Connection, cp: &AuditCheckpoint) -> Result<(), ScoreError> {
+    fn upsert_checkpoint(conn: &Connection, cp: &AuditCheckpoint) -> Result<(), LogatoError> {
         let bh_ref = cp.bundle_hash.as_ref().map(<[u8; 32]>::as_slice);
         let changed = conn
             .execute(
-                "INSERT INTO score_audit_checkpoints (
+                "INSERT INTO logato_audit_checkpoints (
                 log_id, end_seq, end_hash, created_at_ms, bundle_hash, signer_key_id, signature
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(log_id) DO UPDATE SET
@@ -684,7 +685,7 @@ CREATE TABLE score_pruned_ranges (
                 bundle_hash = excluded.bundle_hash,
                 signer_key_id = excluded.signer_key_id,
                 signature = excluded.signature
-             WHERE excluded.end_seq >= score_audit_checkpoints.end_seq",
+             WHERE excluded.end_seq >= logato_audit_checkpoints.end_seq",
                 params![
                     cp.log_id.as_bytes().as_slice(),
                     int(cp.end_seq)?,
@@ -709,14 +710,14 @@ CREATE TABLE score_pruned_ranges (
 
     impl SqliteAuditSink {
         /// Opens or creates a persistent SQLite audit database at `path`.
-        pub fn open_file(path: impl AsRef<Path>) -> Result<Self, ScoreError> {
+        pub fn open_file(path: impl AsRef<Path>) -> Result<Self, LogatoError> {
             // SQLite keeps a database named `:memory:`, or some `file:` addresses, only in memory. A
             // full path always means a real file.
             let path = std::path::absolute(path).map_err(|e| {
-                ScoreError::Storage(format!("the audit file path is unusable: {e}"))
+                LogatoError::Storage(format!("the audit file path is unusable: {e}"))
             })?;
             crate::files::ensure_owner_only_file(&path).map_err(|e| {
-                ScoreError::Storage(format!("creating owner-only audit file failed: {e}"))
+                LogatoError::Storage(format!("creating owner-only audit file failed: {e}"))
             })?;
             let mut conn = Connection::open(path).map_err(map_err)?;
             conn.busy_timeout(BUSY_TIMEOUT).map_err(map_err)?;
@@ -728,7 +729,7 @@ CREATE TABLE score_pruned_ranges (
         }
 
         /// Opens an isolated in-memory SQLite audit database.
-        pub fn open_in_memory() -> Result<Self, ScoreError> {
+        pub fn open_in_memory() -> Result<Self, LogatoError> {
             let mut conn = Connection::open_in_memory().map_err(map_err)?;
             prepare(&mut conn)?;
             Ok(Self {
@@ -742,11 +743,11 @@ CREATE TABLE score_pruned_ranges (
         /// entries to survive a power failure, the application must use `synchronous = FULL`.
         /// Writing fails while the application has a transaction open on the connection, because
         /// rolling it back would remove an entry that was reported as written.
-        pub fn from_shared(conn: SharedSqliteConnection) -> Result<Self, ScoreError> {
+        pub fn from_shared(conn: SharedSqliteConnection) -> Result<Self, LogatoError> {
             {
                 let mut guard = conn
                     .lock()
-                    .map_err(|_| ScoreError::Storage("sqlite lock poisoned".to_owned()))?;
+                    .map_err(|_| LogatoError::Storage("sqlite lock poisoned".to_owned()))?;
                 prepare(&mut guard)?;
             }
             Ok(Self { conn })
@@ -757,18 +758,18 @@ CREATE TABLE score_pruned_ranges (
             Arc::clone(&self.conn)
         }
 
-        fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, ScoreError> {
+        fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, LogatoError> {
             self.conn
                 .lock()
-                .map_err(|_| ScoreError::Storage("sqlite lock poisoned".to_owned()))
+                .map_err(|_| LogatoError::Storage("sqlite lock poisoned".to_owned()))
         }
 
-        fn lock_for_write(&self) -> Result<std::sync::MutexGuard<'_, Connection>, ScoreError> {
+        fn lock_for_write(&self) -> Result<std::sync::MutexGuard<'_, Connection>, LogatoError> {
             let conn = self.lock()?;
             if conn.is_autocommit() {
                 Ok(conn)
             } else {
-                Err(ScoreError::Storage(
+                Err(LogatoError::Storage(
                     "the application has a transaction open on this connection".to_owned(),
                 ))
             }
@@ -780,15 +781,15 @@ CREATE TABLE score_pruned_ranges (
             true
         }
 
-        fn write_entry(&self, entry: &SignedAuditEntry) -> Result<(), ScoreError> {
+        fn write_entry(&self, entry: &SignedAuditEntry) -> Result<(), LogatoError> {
             let blob = entry.to_canonical_bytes()?;
             let conn = self.lock_for_write()?;
             // Entries at or below the checkpoint were archived, so their numbers are taken even
             // though their rows are gone.
             let added = conn.execute(
-                "INSERT INTO score_audit_entries (log_id, seq, timestamp_ms, entry_blob)
+                "INSERT INTO logato_audit_entries (log_id, seq, timestamp_ms, entry_blob)
                  SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS (
-                    SELECT 1 FROM score_audit_checkpoints WHERE log_id = ?1 AND end_seq >= ?2
+                    SELECT 1 FROM logato_audit_checkpoints WHERE log_id = ?1 AND end_seq >= ?2
                  )",
                 params![
                     entry.log_id.as_bytes().as_slice(),
@@ -809,11 +810,11 @@ CREATE TABLE score_pruned_ranges (
     }
 
     impl HotAuditStore for SqliteAuditSink {
-        fn latest_tip(&self, log_id: LogId) -> Result<(u64, [u8; 32]), ScoreError> {
+        fn latest_tip(&self, log_id: LogId) -> Result<(u64, [u8; 32]), LogatoError> {
             let conn = self.lock()?;
             let last_blob: Option<Vec<u8>> = conn
                 .query_row(
-                    "SELECT entry_blob FROM score_audit_entries
+                    "SELECT entry_blob FROM logato_audit_entries
                      WHERE log_id = ?1
                      ORDER BY seq DESC LIMIT 1",
                     params![log_id.as_bytes().as_slice()],
@@ -832,11 +833,11 @@ CREATE TABLE score_pruned_ranges (
             Ok((0, [0u8; 32]))
         }
 
-        fn list_entries(&self, log_id: LogId) -> Result<Vec<SignedAuditEntry>, ScoreError> {
+        fn list_entries(&self, log_id: LogId) -> Result<Vec<SignedAuditEntry>, LogatoError> {
             let conn = self.lock()?;
             let mut stmt = conn
                 .prepare(
-                    "SELECT entry_blob FROM score_audit_entries
+                    "SELECT entry_blob FROM logato_audit_entries
                      WHERE log_id = ?1
                      ORDER BY seq ASC",
                 )
@@ -852,10 +853,14 @@ CREATE TABLE score_pruned_ranges (
             Ok(out)
         }
 
-        fn delete_entries_up_to(&self, log_id: LogId, up_to_seq: u64) -> Result<usize, ScoreError> {
+        fn delete_entries_up_to(
+            &self,
+            log_id: LogId,
+            up_to_seq: u64,
+        ) -> Result<usize, LogatoError> {
             let conn = self.lock_for_write()?;
             conn.execute(
-                "DELETE FROM score_audit_entries
+                "DELETE FROM logato_audit_entries
                  WHERE log_id = ?1 AND seq <= ?2",
                 // No stored number is larger.
                 params![
@@ -866,17 +871,17 @@ CREATE TABLE score_pruned_ranges (
             .map_err(map_err)
         }
 
-        fn save_checkpoint(&self, cp: &AuditCheckpoint) -> Result<(), ScoreError> {
+        fn save_checkpoint(&self, cp: &AuditCheckpoint) -> Result<(), LogatoError> {
             let conn = self.lock_for_write()?;
             upsert_checkpoint(&conn, cp)
         }
 
-        fn latest_checkpoint(&self, log_id: LogId) -> Result<Option<AuditCheckpoint>, ScoreError> {
+        fn latest_checkpoint(&self, log_id: LogId) -> Result<Option<AuditCheckpoint>, LogatoError> {
             let conn = self.lock()?;
             let row = conn
                 .query_row(
                     "SELECT end_seq, end_hash, created_at_ms, bundle_hash, signer_key_id, signature
-                     FROM score_audit_checkpoints WHERE log_id = ?1",
+                     FROM logato_audit_checkpoints WHERE log_id = ?1",
                     params![log_id.as_bytes().as_slice()],
                     |r| {
                         Ok((
@@ -907,10 +912,10 @@ CREATE TABLE score_pruned_ranges (
             }))
         }
 
-        fn save_pruned_summary(&self, s: &PrunedRangeSummary) -> Result<(), ScoreError> {
+        fn save_pruned_summary(&self, s: &PrunedRangeSummary) -> Result<(), LogatoError> {
             let conn = self.lock_for_write()?;
             conn.execute(
-                "INSERT OR REPLACE INTO score_pruned_ranges (
+                "INSERT OR REPLACE INTO logato_pruned_ranges (
                     log_id, from_seq, to_seq, prev_hash, end_hash, entry_count,
                     bundle_hash, pruned_at_ms, signer_key_id, signature
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
@@ -934,13 +939,13 @@ CREATE TABLE score_pruned_ranges (
         fn list_pruned_summaries(
             &self,
             log_id: LogId,
-        ) -> Result<Vec<PrunedRangeSummary>, ScoreError> {
+        ) -> Result<Vec<PrunedRangeSummary>, LogatoError> {
             let conn = self.lock()?;
             let mut stmt = conn
                 .prepare(
                     "SELECT from_seq, to_seq, prev_hash, end_hash, entry_count, bundle_hash,
                             pruned_at_ms, signer_key_id, signature
-                     FROM score_pruned_ranges
+                     FROM logato_pruned_ranges
                      WHERE log_id = ?1
                      ORDER BY from_seq ASC",
                 )
@@ -968,13 +973,13 @@ CREATE TABLE score_pruned_ranges (
             Ok(out)
         }
 
-        fn commit_checkpoint(&self, cp: &AuditCheckpoint) -> Result<usize, ScoreError> {
+        fn commit_checkpoint(&self, cp: &AuditCheckpoint) -> Result<usize, LogatoError> {
             let mut conn = self.lock_for_write()?;
             let tx = conn.transaction().map_err(map_err)?;
             upsert_checkpoint(&tx, cp)?;
             let deleted = tx
                 .execute(
-                    "DELETE FROM score_audit_entries
+                    "DELETE FROM logato_audit_entries
                      WHERE log_id = ?1 AND seq <= ?2",
                     params![cp.log_id.as_bytes().as_slice(), int(cp.end_seq)?],
                 )
@@ -990,18 +995,18 @@ CREATE TABLE score_pruned_ranges (
             to_seq: u64,
             descending: bool,
             limit: usize,
-        ) -> Result<Vec<SignedAuditEntry>, ScoreError> {
+        ) -> Result<Vec<SignedAuditEntry>, LogatoError> {
             let Ok(from_seq) = int(from_seq) else {
                 return Ok(Vec::new());
             };
             let conn = self.lock()?;
             let mut stmt = conn
                 .prepare(if descending {
-                    "SELECT entry_blob FROM score_audit_entries
+                    "SELECT entry_blob FROM logato_audit_entries
                      WHERE log_id = ?1 AND seq >= ?2 AND seq <= ?3
                      ORDER BY seq DESC LIMIT ?4"
                 } else {
-                    "SELECT entry_blob FROM score_audit_entries
+                    "SELECT entry_blob FROM logato_audit_entries
                      WHERE log_id = ?1 AND seq >= ?2 AND seq <= ?3
                      ORDER BY seq ASC LIMIT ?4"
                 })

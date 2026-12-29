@@ -3,10 +3,10 @@
 use std::path::PathBuf;
 
 use crate::domain::{AuditEvent, AuditSeverity};
-use crate::error::ScoreError;
+use crate::error::LogatoError;
 use crate::retention::RetentionPolicy;
 
-/// Where a log is kept and what it keeps, for [`Score::open_with`](crate::Score::open_with).
+/// Where a log is kept and what it keeps, for [`Logato::open_with`](crate::Logato::open_with).
 ///
 /// With the `serde` feature these can be read from JSON, TOML and similar files. An unknown or
 /// misspelled setting is an error. Keys are never settings.
@@ -33,7 +33,7 @@ pub struct Settings {
 }
 
 /// How old entries are archived. The application still calls
-/// [`Score::compact`](crate::Score::compact) with these when it suits.
+/// [`Logato::compact`](crate::Logato::compact) with these when it suits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     feature = "serde",
@@ -95,8 +95,8 @@ impl Settings {
         }
     }
 
-    pub(crate) fn check(&self, limits: SettingsLimits) -> Result<(), ScoreError> {
-        let refuse = |why: String| Err(ScoreError::Config(why));
+    pub(crate) fn check(&self, limits: SettingsLimits) -> Result<(), LogatoError> {
+        let refuse = |why: String| Err(LogatoError::Config(why));
         if self.name.is_empty() {
             return refuse("the log's name is empty".to_owned());
         }
@@ -123,7 +123,7 @@ impl Settings {
     /// Severe enough that the settings themselves cannot leave it out.
     pub(crate) fn event(&self) -> AuditEvent {
         let severity = self.minimum_severity.max(AuditSeverity::Notice);
-        let event = AuditEvent::new(severity, "score.settings")
+        let event = AuditEvent::new(severity, "logato.settings")
             .with_attr("path", self.path.to_string_lossy())
             .with_attr("minimum_severity", format!("{:?}", self.minimum_severity));
         let Some(archive) = &self.archive else {

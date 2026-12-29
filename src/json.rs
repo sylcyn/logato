@@ -78,7 +78,7 @@ impl AuditRecord {
     /// break at the end.
     ///
     /// The action is the message. The event's attributes are grouped under `attributes`, so none
-    /// can be mistaken for a field that Score writes. A record that could not be decrypted has the
+    /// can be mistaken for a field that Logato writes. A record that could not be decrypted has the
     /// message `<encrypted>`.
     ///
     /// The line is readable by anyone and nothing protects it from changes. `seq` and `hash`

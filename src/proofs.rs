@@ -1,7 +1,7 @@
 //! Machine-checked proofs. Run them with `cargo kani`. An ordinary build leaves them out.
 //!
 //! Each proof covers every possible input up to the sizes it names, not a sample. The proofs
-//! treat hashes and signatures as given: they show that Score signs and compares the right
+//! treat hashes and signatures as given: they show that Logato signs and compares the right
 //! things, not that `BLAKE3` or `Ed25519` are secure.
 
 use core::mem::ManuallyDrop;
@@ -13,10 +13,10 @@ use crate::domain::{
     SignedAuditEntry, bridge_pruned, checkpoint_message, entry_message, pruned_message,
     verify_audit_chain,
 };
-use crate::error::ScoreError;
+use crate::error::LogatoError;
 use crate::id::{KeyId, LogId};
 
-type Checked = Result<(), ScoreError>;
+type Checked = Result<(), LogatoError>;
 type Read = Result<(), Malformed>;
 
 const KEY: KeyId = KeyId::from_bytes([1; 16]);
@@ -98,7 +98,7 @@ fn reading_arbitrary_bytes_never_crashes() {
     }
 }
 
-/// Whatever a read accepts is exactly what Score writes for that value, so no value has a
+/// Whatever a read accepts is exactly what Logato writes for that value, so no value has a
 /// second spelling.
 macro_rules! one_spelling {
     ($($name:ident: $size:literal, $read:expr, $write:expr;)*) => {$(
@@ -203,7 +203,7 @@ fn entry_message_reads_back(payload: &[u8]) -> Read {
         payload,
     )?;
     let mut dec = WireDecoder::new(&message);
-    next_is(&mut dec, b"score.v1.entry-hash\0")?;
+    next_is(&mut dec, b"logato.v1.entry-hash\0")?;
     assert!(dec.read_u64()? == seq);
     next_is(&mut dec, &log)?;
     assert!(dec.read_u64()? == time);
@@ -237,7 +237,7 @@ fn checkpoint_message_reads_back(bundle: Option<[u8; 32]>) -> Read {
         KeyId::from_bytes(signer),
     )?;
     let mut dec = WireDecoder::new(&message);
-    next_is(&mut dec, b"score.v1.checkpoint\0")?;
+    next_is(&mut dec, b"logato.v1.checkpoint\0")?;
     next_is(&mut dec, &log)?;
     assert!(dec.read_u64()? == seq);
     next_is(&mut dec, &end)?;
@@ -270,7 +270,7 @@ fn a_removed_range_signature_covers_every_field() -> Read {
         KeyId::from_bytes(signer),
     )?;
     let mut dec = WireDecoder::new(&message);
-    next_is(&mut dec, b"score.v1.pruned-range\0")?;
+    next_is(&mut dec, b"logato.v1.pruned-range\0")?;
     next_is(&mut dec, &log)?;
     assert!(dec.read_u64()? == from);
     assert!(dec.read_u64()? == to);
@@ -324,7 +324,7 @@ fn an_archive_signature_covers_every_field() -> Read {
     };
     let message = bundle.message()?;
     let mut dec = WireDecoder::new(&message);
-    next_is(&mut dec, b"score.v1.bundle\0")?;
+    next_is(&mut dec, b"logato.v1.bundle\0")?;
     next_is(&mut dec, bundle.log_id.as_bytes())?;
     assert!(dec.read_u64()? == bundle.from_seq);
     assert!(dec.read_u64()? == bundle.to_seq);
