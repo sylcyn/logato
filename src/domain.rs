@@ -26,11 +26,6 @@ pub const MAX_EVENT_BYTES: usize = 1024 * 1024;
 
 /// Severity tier for configurable sink filtering.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(
-    feature = "serde",
-    derive(serde::Deserialize),
-    serde(rename_all = "lowercase")
-)]
 #[repr(u8)]
 pub enum AuditSeverity {
     /// Low-level security diagnostics.
@@ -124,6 +119,7 @@ impl SpanBookend {
 /// [`AuditEvent::with_attr`] takes text, whole numbers and `bool` directly. Record a fraction as
 /// text, or in a smaller unit such as cents or milliseconds.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AttrValue {
     /// Text.
     Text(String),
@@ -778,7 +774,7 @@ impl PrunedRangeSummary {
         signer: &SigningKey,
     ) -> Result<Self, LogatoError> {
         let vk = signer.verifying_key();
-        Self::from_bundle_with(bundle, pruned_at_ms, signer, |kid| {
+        Self::from_bundle_with(bundle, pruned_at_ms, signer, |_, kid| {
             (kid == vk.key_id()).then_some(vk)
         })
     }
@@ -789,7 +785,7 @@ impl PrunedRangeSummary {
         bundle: &AuditBundle,
         pruned_at_ms: u64,
         signer: &SigningKey,
-        resolve_vk: impl Fn(KeyId) -> Option<VerifyingKey>,
+        resolve_vk: impl Fn(SignerRole, KeyId) -> Option<VerifyingKey>,
     ) -> Result<Self, LogatoError> {
         bundle.verify_with(resolve_vk)?;
         let signer_key_id = signer.verifying_key().key_id();
@@ -1008,7 +1004,7 @@ impl AuditBundle {
                 "audit bundle signer key_id mismatch".to_owned(),
             ));
         }
-        self.verify_with(|kid| (kid == vk.key_id()).then_some(*vk))
+        self.verify_with(|_, kid| (kid == vk.key_id()).then_some(*vk))
     }
 
     /// Verifies this cold bundle's header fields, internal entry hash chain, every entry
@@ -1016,9 +1012,9 @@ impl AuditBundle {
     /// bundle signer and each entry signer through `resolve_vk`.
     pub fn verify_with(
         &self,
-        resolve_vk: impl Fn(KeyId) -> Option<VerifyingKey>,
+        resolve_vk: impl Fn(SignerRole, KeyId) -> Option<VerifyingKey>,
     ) -> Result<(), LogatoError> {
-        let bundle_vk = resolve_vk(self.signer_key_id).ok_or_else(|| {
+        let bundle_vk = resolve_vk(SignerRole::Authority, self.signer_key_id).ok_or_else(|| {
             LogatoError::ChainIntegrityViolation("unknown audit bundle signing key".to_owned())
         })?;
         let first = self.entries.first().ok_or_else(|| {
@@ -1050,7 +1046,7 @@ impl AuditBundle {
                     "audit bundle internal chain broken".to_owned(),
                 ));
             }
-            let vk = resolve_vk(entry.signer_key_id).ok_or_else(|| {
+            let vk = resolve_vk(SignerRole::Entry, entry.signer_key_id).ok_or_else(|| {
                 LogatoError::ChainIntegrityViolation(format!(
                     "unknown signer key for entry {}",
                     entry.seq
@@ -1080,7 +1076,7 @@ pub(crate) fn seq_after(seq: u64) -> Result<u64, LogatoError> {
     })
 }
 
-fn foreign_record() -> LogatoError {
+pub(crate) fn foreign_record() -> LogatoError {
     LogatoError::ChainIntegrityViolation("a record belongs to another log".to_owned())
 }
 
@@ -1088,13 +1084,13 @@ fn foreign_record() -> LogatoError {
 fn verify_pruned(
     ranges: &[PrunedRangeSummary],
     log: Option<LogId>,
-    resolve_vk: impl Fn(KeyId) -> Option<VerifyingKey>,
+    resolve_vk: impl Fn(SignerRole, KeyId) -> Option<VerifyingKey>,
 ) -> Result<(), LogatoError> {
     for summary in ranges {
         if log.is_some_and(|log| log != summary.log_id) {
             return Err(foreign_record());
         }
-        let vk = resolve_vk(summary.signer_key_id).ok_or_else(|| {
+        let vk = resolve_vk(SignerRole::Authority, summary.signer_key_id).ok_or_else(|| {
             LogatoError::ChainIntegrityViolation("unknown pruned summary signing key".to_owned())
         })?;
         summary.verify(&vk)?;
@@ -1137,7 +1133,7 @@ pub fn verify_bundle_continuity(
     bundles: &[AuditBundle],
     pruned_ranges: &[PrunedRangeSummary],
     tail: Option<&AuditCheckpoint>,
-    resolve_vk: impl Fn(KeyId) -> Option<VerifyingKey>,
+    resolve_vk: impl Fn(SignerRole, KeyId) -> Option<VerifyingKey>,
 ) -> Result<(), LogatoError> {
     let Some(first) = bundles.first() else {
         return Ok(());
@@ -1167,7 +1163,7 @@ pub fn verify_bundle_continuity(
         expected_prev = bundle.end_hash;
     }
     if let Some(cp) = tail {
-        let vk = resolve_vk(cp.signer_key_id).ok_or_else(|| {
+        let vk = resolve_vk(SignerRole::Authority, cp.signer_key_id).ok_or_else(|| {
             LogatoError::ChainIntegrityViolation("unknown checkpoint signing key".to_owned())
         })?;
         cp.verify(&vk)?;
@@ -1227,6 +1223,19 @@ impl ChainAnchor {
     }
 }
 
+/// What a signature is needed for. Functions that check a log ask for a key with the role that it
+/// must have.
+///
+/// Someone who may sign their own entries must not be given [`Self::Authority`]. That role can state
+/// that entries were archived or removed on purpose, so it can hide what other people did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SignerRole {
+    /// Signed one entry.
+    Entry,
+    /// Signed a checkpoint, an archive or a removed range.
+    Authority,
+}
+
 /// Verified tip summary returned by [`verify_audit_chain`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuditChainTip {
@@ -1240,14 +1249,17 @@ pub struct AuditChainTip {
 
 /// Verifies a sequence of [`SignedAuditEntry`]s of one log offline, optionally anchored to a prior
 /// [`AuditCheckpoint`] (from hot compaction) and/or known [`PrunedRangeSummary`] attestations.
+///
+/// `resolve_vk` returns the key with that ID only if it may sign in that [`SignerRole`]. This does
+/// not know which log you expect, so compare `log_id` yourself.
 pub fn verify_audit_chain(
     entries: &[SignedAuditEntry],
     anchor: Option<&AuditCheckpoint>,
     pruned_ranges: &[PrunedRangeSummary],
-    resolve_vk: impl Fn(KeyId) -> Option<VerifyingKey>,
+    resolve_vk: impl Fn(SignerRole, KeyId) -> Option<VerifyingKey>,
 ) -> Result<AuditChainTip, LogatoError> {
     let (mut expected_seq, mut expected_prev_hash) = if let Some(cp) = anchor {
-        let cp_vk = resolve_vk(cp.signer_key_id).ok_or_else(|| {
+        let cp_vk = resolve_vk(SignerRole::Authority, cp.signer_key_id).ok_or_else(|| {
             LogatoError::ChainIntegrityViolation("unknown checkpoint signing key".to_owned())
         })?;
         cp.verify(&cp_vk)?;
@@ -1293,7 +1305,7 @@ pub fn verify_audit_chain(
                 entry.seq
             )));
         }
-        let vk = resolve_vk(entry.signer_key_id).ok_or_else(|| {
+        let vk = resolve_vk(SignerRole::Entry, entry.signer_key_id).ok_or_else(|| {
             LogatoError::ChainIntegrityViolation(format!(
                 "unknown signer key for entry {}",
                 entry.seq
@@ -1468,11 +1480,12 @@ mod tests {
 
     const LOG: LogId = LogId::from_bytes([1; 32]);
 
+    #[allow(clippy::unwrap_used)]
     fn signer() -> SigningKey {
-        SigningKey::from_seed([1; 32])
+        SigningKey::from_seed([1; 32]).unwrap()
     }
 
-    fn resolve(id: KeyId) -> Option<VerifyingKey> {
+    fn resolve(_: SignerRole, id: KeyId) -> Option<VerifyingKey> {
         let key = signer().verifying_key();
         (id == key.key_id()).then_some(key)
     }

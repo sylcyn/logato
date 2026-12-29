@@ -49,15 +49,15 @@ impl Keys {
         out
     }
 
-    /// Restores keys saved with [`Self::to_bytes`].
-    pub fn from_bytes(bytes: &[u8; 64]) -> Self {
+    /// Restores keys saved with [`Self::to_bytes`]. An empty record, all zeros, is an error.
+    pub fn from_bytes(bytes: &[u8; 64]) -> Result<Self, LogatoError> {
         let (mut signing, mut encryption) = (Zeroizing::new([0u8; 32]), Zeroizing::new([0u8; 32]));
         signing.copy_from_slice(&bytes[..32]);
         encryption.copy_from_slice(&bytes[32..]);
-        Self {
-            signing: SigningKey::from_seed(*signing),
+        Ok(Self {
+            signing: SigningKey::from_seed(*signing)?,
             encryption: EncryptionKey::from_bytes(*encryption),
-        }
+        })
     }
 
     /// The public key. Anyone holding it can check the log without being able to add to it.
@@ -205,7 +205,8 @@ impl Logato {
         Ok(self)
     }
 
-    /// Records `event` now. When this returns, the entry is in the database.
+    /// Records `event` now. When this returns without an error, the entry is in the database. The
+    /// one exception is an event that [`Settings::minimum_severity`] leaves out.
     pub fn record(&self, event: &AuditEvent) -> Result<(), LogatoError> {
         self.logger.log(event).map(drop)
     }
@@ -247,7 +248,7 @@ impl Logato {
         let own = self.keys.verifying_key();
         let entries = self.store.list_entries(self.log)?;
         let checkpoint = self.store.latest_checkpoint(self.log)?;
-        let tip = verify_audit_chain(&entries, checkpoint.as_ref(), &[], |id| {
+        let tip = verify_audit_chain(&entries, checkpoint.as_ref(), &[], |_, id| {
             (id == own.key_id()).then_some(own)
         })?;
         if entries.iter().any(|e| e.log_id != self.log)
@@ -282,11 +283,11 @@ impl Logato {
             policy,
             &*self.store,
             &FileColdBundleStore::open_dir(folder)?,
-            |_| None,
+            |_, _| None,
         )
     }
 
-    /// The full logger, for traces with details and entries signed by someone else.
+    /// The full logger, for example for traces with details.
     pub const fn logger(&self) -> &AuditLogger {
         &self.logger
     }

@@ -1,7 +1,9 @@
 //! Fluent [`AuditQuery`] builder over any [`HotAuditStore`].
 
 use crate::crypto::{EncryptionKey, VerifyingKey};
-use crate::domain::{AuditEvent, AuditPayloadMode, AuditSeverity, SignedAuditEntry};
+use std::collections::BTreeSet;
+
+use crate::domain::{AuditEvent, AuditPayloadMode, AuditSeverity, SignedAuditEntry, SignerRole};
 use crate::error::LogatoError;
 use crate::id::{KeyId, LogId, SpanId, TraceId, UserId};
 use crate::retention::load_verified_bundles;
@@ -25,6 +27,7 @@ pub struct AuditRecord {
 
 /// Outcome of [`AuditQuery::run`]: the matching records plus what the scan could not cover.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AuditQueryResult {
     /// Matching records after `skip`/`take`.
     pub records: Vec<AuditRecord>,
@@ -42,7 +45,7 @@ pub struct AuditQueryResult {
 
 struct ColdSource<'a> {
     store: &'a dyn ColdBundleStore,
-    resolve_vk: Box<dyn Fn(KeyId) -> Option<VerifyingKey> + 'a>,
+    resolve_vk: Box<dyn Fn(SignerRole, KeyId) -> Option<VerifyingKey> + 'a>,
 }
 
 enum Outcome {
@@ -55,7 +58,8 @@ struct Scan {
     result: AuditQueryResult,
     to_skip: usize,
     take: usize,
-    last_seq: Option<u64>,
+    /// Hashes of the entries examined so far, when an archive is searched too.
+    seen: BTreeSet<[u8; 32]>,
 }
 
 /// Fluent query builder over a [`HotAuditStore`] scoped to one log.
@@ -123,7 +127,7 @@ impl<'a, H: HotAuditStore> AuditQuery<'a, H> {
     pub fn with_cold_bundles(
         mut self,
         cold: &'a dyn ColdBundleStore,
-        resolve_vk: impl Fn(KeyId) -> Option<VerifyingKey> + 'a,
+        resolve_vk: impl Fn(SignerRole, KeyId) -> Option<VerifyingKey> + 'a,
     ) -> Self {
         self.cold = Some(ColdSource {
             store: cold,
@@ -281,17 +285,11 @@ impl<'a, H: HotAuditStore> AuditQuery<'a, H> {
 
     /// Examines one entry; returns `false` when the scan must stop.
     fn consider(&self, entry: SignedAuditEntry, scan: &mut Scan) -> Result<bool, LogatoError> {
-        // Cold and hot storage can briefly hold the same entry; each is examined once.
-        if scan.last_seq.is_some_and(|last| {
-            if self.descending {
-                entry.seq >= last
-            } else {
-                entry.seq <= last
-            }
-        }) {
+        // Cold and hot storage can briefly hold the same entry; each is examined once. Two different
+        // entries with one number, for example after an old backup was restored, are both shown.
+        if self.cold.is_some() && !scan.seen.insert(entry.entry_hash) {
             return Ok(true);
         }
-        scan.last_seq = Some(entry.seq);
         if scan.result.scanned_entries >= self.max_scan {
             scan.result.truncated = true;
             return Ok(false);
@@ -361,7 +359,7 @@ impl<'a, H: HotAuditStore> AuditQuery<'a, H> {
             result: AuditQueryResult::default(),
             to_skip: self.skip,
             take: self.take.unwrap_or(usize::MAX),
-            last_seq: None,
+            seen: BTreeSet::new(),
         };
         if scan.take == 0 {
             return Ok(scan.result);

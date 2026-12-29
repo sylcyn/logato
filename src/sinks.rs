@@ -2,7 +2,8 @@
 //! `SqliteAuditSink`), cold bundle storage (`ColdBundleStore`), and [`ConsoleAuditSink`].
 
 use std::collections::BTreeMap;
-use std::sync::RwLock;
+use std::io::Write as _;
+use std::sync::{Arc, RwLock};
 
 use crate::domain::{
     AuditBundle, AuditCheckpoint, AuditPayloadMode, AuditSeverity, PrunedRangeSummary,
@@ -14,7 +15,7 @@ use crate::id::LogId;
 /// Pluggable sink receiving every signed audit entry produced by [`crate::AuditLogger`].
 ///
 /// ```
-/// use std::sync::{Arc, mpsc};
+/// use std::sync::mpsc;
 ///
 /// use logato::{
 ///     AuditLogger, AuditSink, EncryptionKey, LogId, LogatoError, SignedAuditEntry, SigningKey,
@@ -35,7 +36,7 @@ use crate::id::LogId;
 /// let (sender, receiver) = mpsc::channel();
 /// let logger = AuditLogger::builder(LogId::named("my-app"), SigningKey::generate()?)
 ///     .encrypted_with(EncryptionKey::generate()?)
-///     .write_to(Arc::new(Forward(sender)))
+///     .write_to(Forward(sender))
 ///     .build()?;
 /// logger.info("worker.started")?;
 ///
@@ -47,14 +48,85 @@ use crate::id::LogId;
 /// # }
 /// ```
 pub trait AuditSink: Send + Sync {
-    /// Opt in only when success acknowledges final acceptance, including
-    /// persistence for durable stores. Background queues cannot opt in.
+    /// Return `true` if this sink stores entries and an entry is safely stored when
+    /// [`Self::write_entry`] succeeds. Return `false` for displays and background queues.
+    ///
+    /// A logger writes to these sinks first. If none of them keeps an entry, it was not recorded, even
+    /// if a display could have shown it.
     fn acknowledges_delivery(&self) -> bool {
         false
     }
 
     /// Persists or emits one newly signed [`SignedAuditEntry`].
+    ///
+    /// The logger waits for this call. Recording to the same logger from here never returns.
     fn write_entry(&self, entry: &SignedAuditEntry) -> Result<(), LogatoError>;
+
+    /// Waits until every accepted entry has been handled. Only sinks that work in the background
+    /// need this.
+    fn flush(&self) -> Result<(), LogatoError> {
+        Ok(())
+    }
+}
+
+/// Lets a program keep using a sink, for example to search it, after giving a clone to a logger.
+impl<S: AuditSink + ?Sized> AuditSink for Arc<S> {
+    fn acknowledges_delivery(&self) -> bool {
+        (**self).acknowledges_delivery()
+    }
+
+    fn write_entry(&self, entry: &SignedAuditEntry) -> Result<(), LogatoError> {
+        (**self).write_entry(entry)
+    }
+
+    fn flush(&self) -> Result<(), LogatoError> {
+        (**self).flush()
+    }
+}
+
+impl<S: HotAuditStore + ?Sized> HotAuditStore for Arc<S> {
+    fn latest_tip(&self, log_id: LogId) -> Result<(u64, [u8; 32]), LogatoError> {
+        (**self).latest_tip(log_id)
+    }
+
+    fn list_entries(&self, log_id: LogId) -> Result<Vec<SignedAuditEntry>, LogatoError> {
+        (**self).list_entries(log_id)
+    }
+
+    fn delete_entries_up_to(&self, log_id: LogId, up_to_seq: u64) -> Result<usize, LogatoError> {
+        (**self).delete_entries_up_to(log_id, up_to_seq)
+    }
+
+    fn save_checkpoint(&self, checkpoint: &AuditCheckpoint) -> Result<(), LogatoError> {
+        (**self).save_checkpoint(checkpoint)
+    }
+
+    fn latest_checkpoint(&self, log_id: LogId) -> Result<Option<AuditCheckpoint>, LogatoError> {
+        (**self).latest_checkpoint(log_id)
+    }
+
+    fn save_pruned_summary(&self, summary: &PrunedRangeSummary) -> Result<(), LogatoError> {
+        (**self).save_pruned_summary(summary)
+    }
+
+    fn list_pruned_summaries(&self, log_id: LogId) -> Result<Vec<PrunedRangeSummary>, LogatoError> {
+        (**self).list_pruned_summaries(log_id)
+    }
+
+    fn commit_checkpoint(&self, checkpoint: &AuditCheckpoint) -> Result<usize, LogatoError> {
+        (**self).commit_checkpoint(checkpoint)
+    }
+
+    fn list_entries_range(
+        &self,
+        log_id: LogId,
+        from_seq: u64,
+        to_seq: u64,
+        descending: bool,
+        limit: usize,
+    ) -> Result<Vec<SignedAuditEntry>, LogatoError> {
+        (**self).list_entries_range(log_id, from_seq, to_seq, descending, limit)
+    }
 }
 
 /// Queryable, compactable audit storage implemented by [`MemoryAuditSink`].
@@ -521,7 +593,10 @@ impl ConsoleAuditSink {
     /// Creates a sink printing formatted audit lines to standard output.
     pub fn stdout() -> Self {
         Self {
-            sink_fn: Box::new(|line| println!("{line}")),
+            // `println!` would panic, and stop the log, when nobody reads the output any more.
+            sink_fn: Box::new(|line| {
+                let _ = writeln!(std::io::stdout().lock(), "{line}");
+            }),
             min_severity: AuditSeverity::Debug,
         }
     }
@@ -558,9 +633,11 @@ impl AuditSink for ConsoleAuditSink {
             AuditPayloadMode::Encrypted => {
                 format!("<encrypted {} bytes>", entry.payload_bytes.len())
             }
-            AuditPayloadMode::PlaintextOptIn => entry
-                .open_event(None)
-                .map_or_else(|_| "<invalid plaintext>".to_owned(), |ev| ev.action),
+            AuditPayloadMode::PlaintextOptIn => entry.open_event(None).map_or_else(
+                |_| "<invalid plaintext>".to_owned(),
+                // An action must not be able to add lines or control the terminal.
+                |ev| ev.action.escape_debug().to_string(),
+            ),
         };
         let line = format!(
             "[LOGATO seq={} ts={} sev={:?} signer={}] {}",
@@ -638,13 +715,17 @@ CREATE TABLE logato_pruned_ranges (
     }
 
     /// Settings for a connection that belongs to the log alone. `FULL` keeps an entry that was
-    /// reported as written even if the power fails right after.
+    /// reported as written even if the power fails right after. Apple systems also need `fullfsync`
+    /// for that. Others ignore it.
     fn configure(conn: &Connection) -> Result<(), LogatoError> {
         let started = Instant::now();
         loop {
             // Switching to WAL can fail at once, without waiting, while another process does the
             // same to a new file.
-            match conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;") {
+            match conn.execute_batch(
+                "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;
+                 PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON;",
+            ) {
                 Err(e)
                     if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
                         && started.elapsed() < BUSY_TIMEOUT =>
@@ -774,9 +855,12 @@ CREATE TABLE logato_pruned_ranges (
         /// Keeps the log in a database that the application already has open.
         ///
         /// Turns on `secure_delete` for the connection and leaves its other settings alone. For
-        /// entries to survive a power failure, the application must use `synchronous = FULL`.
-        /// Writing fails while the application has a transaction open on the connection, because
-        /// rolling it back would remove an entry that was reported as written.
+        /// entries to survive a power failure, the application must use `synchronous = FULL`, and
+        /// on Apple systems also `fullfsync = ON`.
+        ///
+        /// Release the connection's lock before you record anything, or the call never returns.
+        /// Recording fails while a transaction is open on the connection, because rolling it back
+        /// would remove an entry that was reported as written.
         pub fn from_shared(conn: SharedSqliteConnection) -> Result<Self, LogatoError> {
             {
                 let mut guard = conn

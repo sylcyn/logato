@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use logato::{
     AuditEvent, AuditLogger, AuditQuery, AuditSeverity, BackpressurePolicy, ColdBundleStore,
     ConsoleAuditSink, EncryptionKey, HotAuditStore, LogId, LogatoError, MemoryAuditSink,
-    MemoryColdBundleStore, RetentionPolicy, SigningKey, UserId, verify_audit_chain,
+    MemoryColdBundleStore, RetentionPolicy, SignerRole, SigningKey, UserId, verify_audit_chain,
 };
 
 fn main() -> Result<(), LogatoError> {
@@ -35,7 +35,7 @@ fn main() -> Result<(), LogatoError> {
                 64,
                 BackpressurePolicy::Block,
             )
-            .write_to(Arc::new(ConsoleAuditSink::stdout()))
+            .write_to(ConsoleAuditSink::stdout())
             .with_retention(
                 RetentionPolicy::builder()
                     .min_hot_age_days(30)
@@ -79,10 +79,10 @@ fn main() -> Result<(), LogatoError> {
     let admin_vk = admin_kp.verifying_key();
     let entries = hot.list_entries(LOG)?;
     let cp = hot.latest_checkpoint(LOG)?;
-    let tip = verify_audit_chain(&entries, cp.as_ref(), &[], |kid| {
+    let tip = verify_audit_chain(&entries, cp.as_ref(), &[], |role, kid| {
         if kid == auth_vk.key_id() {
             Some(auth_vk)
-        } else if kid == admin_vk.key_id() {
+        } else if role == SignerRole::Entry && kid == admin_vk.key_id() {
             Some(admin_vk)
         } else {
             None

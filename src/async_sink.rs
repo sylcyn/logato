@@ -8,7 +8,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use crate::domain::SignedAuditEntry;
@@ -33,51 +33,72 @@ pub enum BackpressurePolicy {
 
 enum WorkerCommand {
     Write(Box<SignedAuditEntry>),
-    Flush(mpsc::Sender<Result<(), LogatoError>>),
+    Flush(mpsc::Sender<()>),
 }
 
 /// Non-blocking background [`AuditSink`] decorator wrapping any inner sink (e.g., `SqliteAuditSink`).
+///
+/// If the inner sink fails, writing stops there and every later call returns that error. What was
+/// stored stays a valid log. To continue, build a new logger with
+/// [`resume_from`](crate::AuditLoggerBuilder::resume_from).
 ///
 /// Dropping `AsyncAuditSink` automatically drains all queued entries before joining its worker thread.
 pub struct AsyncAuditSink {
     tx: Mutex<Option<SyncSender<WorkerCommand>>>,
     policy: BackpressurePolicy,
     written: Arc<AtomicU64>,
+    /// The first error. It stays, so everyone who had an entry accepted can learn of it.
+    failed: Arc<OnceLock<LogatoError>>,
     dropped: Arc<AtomicU64>,
-    worker: Mutex<Option<JoinHandle<Result<(), LogatoError>>>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl AsyncAuditSink {
-    /// Wraps `inner` with a bounded background queue of `capacity` entries (`>= 1`).
-    pub fn new(inner: Arc<dyn AuditSink>, capacity: usize, policy: BackpressurePolicy) -> Self {
-        let cap = capacity.max(1);
+    /// Wraps `inner` with a background queue of `capacity` entries, from 1 to 65,536.
+    ///
+    /// Prefer [`write_to_async`](crate::AuditLoggerBuilder::write_to_async), which also lets
+    /// [`AuditLogger::close_and_flush`](crate::AuditLogger::close_and_flush) close the queue.
+    pub fn new(
+        inner: impl AuditSink + 'static,
+        capacity: usize,
+        policy: BackpressurePolicy,
+    ) -> Self {
+        let cap = capacity.clamp(1, 65_536);
         let (tx, rx) = mpsc::sync_channel::<WorkerCommand>(cap);
         let written = Arc::new(AtomicU64::new(0));
         let worker_written = Arc::clone(&written);
 
+        let failed = Arc::new(OnceLock::new());
+        let worker_failed = Arc::clone(&failed);
+
         let handle = thread::spawn(move || {
-            // The first failure since the last flush. Later ones usually follow from it.
-            let mut failed = Ok(());
             while let Ok(cmd) = rx.recv() {
                 match cmd {
-                    WorkerCommand::Write(entry) => match inner.write_entry(&entry) {
-                        Ok(()) => {
-                            worker_written.fetch_add(1, Ordering::Relaxed);
+                    // Nothing is written after a failure. The next entry would leave a gap, and a log
+                    // with a gap never verifies again.
+                    WorkerCommand::Write(entry) if worker_failed.get().is_none() => {
+                        match inner.write_entry(&entry) {
+                            Ok(()) => {
+                                worker_written.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(e) => {
+                                let _ = worker_failed.set(e);
+                            }
                         }
-                        Err(e) => failed = failed.and(Err(e)),
-                    },
+                    }
+                    WorkerCommand::Write(_) => {}
                     WorkerCommand::Flush(ack) => {
-                        let _ = ack.send(std::mem::replace(&mut failed, Ok(())));
+                        let _ = ack.send(());
                     }
                 }
             }
-            failed
         });
 
         Self {
             tx: Mutex::new(Some(tx)),
             policy,
             written,
+            failed,
             dropped: Arc::new(AtomicU64::new(0)),
             worker: Mutex::new(Some(handle)),
         }
@@ -93,8 +114,8 @@ impl AsyncAuditSink {
         self.dropped.load(Ordering::Relaxed)
     }
 
-    /// Blocks until every previously enqueued entry has been written to the wrapped sink,
-    /// surfacing any background sink error.
+    /// Blocks until every previously enqueued entry has been written to the wrapped sink, or returns
+    /// the first background error.
     pub fn flush(&self) -> Result<(), LogatoError> {
         let sender = {
             let guard = self
@@ -111,11 +132,15 @@ impl AsyncAuditSink {
             .map_err(|_| LogatoError::Storage("async audit worker disconnected".to_owned()))?;
         ack_rx
             .recv()
-            .map_err(|_| LogatoError::Storage("async audit flush interrupted".to_owned()))?
+            .map_err(|_| LogatoError::Storage("async audit flush interrupted".to_owned()))?;
+        self.outcome()
     }
 
-    /// Refuses new entries, writes every accepted one, and returns the first background error that
-    /// was not reported yet.
+    fn outcome(&self) -> Result<(), LogatoError> {
+        self.failed.get().cloned().map_or(Ok(()), Err)
+    }
+
+    /// Refuses new entries, writes every accepted one, and returns the first background error.
     pub fn close_and_flush(&self) -> Result<(), LogatoError> {
         // The worker ends when the last sender is gone. That includes a copy held by a call to
         // `write_entry` that is still running, so its entry is written too.
@@ -128,21 +153,26 @@ impl AsyncAuditSink {
         self.join_worker()
     }
 
-    /// Waits for the worker to end. Only the first caller gets its error.
+    /// Waits for the worker to end.
     fn join_worker(&self) -> Result<(), LogatoError> {
         let mut worker = self.worker.lock().unwrap_or_else(PoisonError::into_inner);
-        worker.take().map_or(Ok(()), |handle| {
-            handle.join().unwrap_or_else(|_| {
-                Err(LogatoError::Storage(
-                    "the background audit writer panicked".to_owned(),
-                ))
-            })
-        })
+        if worker.take().is_some_and(|handle| handle.join().is_err()) {
+            let _ = self.failed.set(LogatoError::Storage(
+                "the background audit writer panicked".to_owned(),
+            ));
+        }
+        drop(worker);
+        self.outcome()
     }
 }
 
 impl AuditSink for AsyncAuditSink {
+    fn flush(&self) -> Result<(), LogatoError> {
+        Self::flush(self)
+    }
+
     fn write_entry(&self, entry: &SignedAuditEntry) -> Result<(), LogatoError> {
+        self.outcome()?;
         let sender = {
             let guard = self
                 .tx

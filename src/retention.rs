@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::crypto::{SigningKey, VerifyingKey, same};
 use crate::domain::{
-    AuditBundle, AuditCheckpoint, PrunedRangeSummary, SignedAuditEntry, verify_audit_chain,
-    verify_bundle_continuity,
+    AuditBundle, AuditCheckpoint, PrunedRangeSummary, SignedAuditEntry, SignerRole, foreign_record,
+    verify_audit_chain, verify_bundle_continuity,
 };
 use crate::error::LogatoError;
 use crate::id::{KeyId, LogId};
@@ -90,6 +90,7 @@ impl RetentionPolicyBuilder {
 
 /// Configurable tiered retention policy for `logato`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RetentionPolicy {
     /// Minimum age (days) before entries leave hot storage.
     pub min_hot_age_days: u32,
@@ -122,6 +123,7 @@ impl RetentionPolicy {
 
 /// Summary of actions performed by [`execute_retention`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RetentionReport {
     /// Hot entries compacted into cold bundles and pruned from hot storage.
     pub bundled_entries: usize,
@@ -144,12 +146,13 @@ pub struct RetentionReport {
     /// Set when the verified cold bundles remaining after this run do not form one unbroken chain
     /// up to the hot checkpoint: a bundle in the middle or at the end is missing or rejected, or
     /// the archive holds history that the database does not. A missing oldest bundle, or an empty
-    /// archive, looks like normal expiry and is not reported.
+    /// archive, looks like normal expiry and is not reported, however many are missing.
     pub cold_continuity_error: Option<String>,
 }
 
 /// Cold archive contents split by verification outcome, returned by [`load_verified_bundles`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct VerifiedBundles {
     /// Bundles that passed [`AuditBundle::verify_with`], ordered by `from_seq`.
     pub bundles: Vec<AuditBundle>,
@@ -165,7 +168,7 @@ pub struct VerifiedBundles {
 pub fn load_verified_bundles<C: ColdBundleStore + ?Sized>(
     cold: &C,
     log_id: LogId,
-    resolve_vk: impl Fn(KeyId) -> Option<VerifyingKey>,
+    resolve_vk: impl Fn(SignerRole, KeyId) -> Option<VerifyingKey>,
 ) -> Result<VerifiedBundles, LogatoError> {
     let (listed, unreadable) = cold.list_readable_bundles(log_id)?;
     let mut out = VerifiedBundles {
@@ -196,7 +199,7 @@ pub fn execute_retention<H: HotAuditStore, C: ColdBundleStore>(
     signer: &SigningKey,
     now_ms: u64,
 ) -> Result<RetentionReport, LogatoError> {
-    execute_retention_with_keys(policy, log_id, hot, cold, signer, |_| None, now_ms)
+    execute_retention_with_keys(policy, log_id, hot, cold, signer, |_, _| None, now_ms)
 }
 
 /// Removes hot rows already covered by `checkpoint` (left behind when an earlier run stopped
@@ -227,9 +230,24 @@ fn recover_covered_hot_entries<H: HotAuditStore>(
     Ok(covered)
 }
 
+/// The archives that hold nothing after entry `end_seq`.
+fn up_to(bundles: &[AuditBundle], end_seq: u64) -> impl Iterator<Item = &AuditBundle> {
+    bundles.iter().filter(move |b| b.to_seq <= end_seq)
+}
+
+fn hashes<'a>(bundles: impl Iterator<Item = &'a AuditBundle>) -> BTreeSet<[u8; 32]> {
+    bundles
+        .flat_map(|b| b.entries.iter().map(|e| e.entry_hash))
+        .collect()
+}
+
 /// Like [`execute_retention`], but resolves entry, checkpoint, summary, and bundle signers
 /// through `resolve_vk` in addition to `signer`'s own key, so logs containing entries signed via
-/// `log_signed_by` or by a previous authority key can still be compacted.
+/// `log_signed_by` or by a previous authority key can still be compacted. Return a key only for the
+/// [`SignerRole`] that it may have.
+///
+/// Ages come from `now_ms`, so a clock that is far ahead archives and later deletes entries too
+/// early. An archive is never deleted in the run that made it.
 ///
 /// The run is safe to repeat after an interruption: cold bundles are written before the
 /// checkpoint, the checkpoint and the hot prune are committed in one atomic store operation,
@@ -243,16 +261,21 @@ pub fn execute_retention_with_keys<H: HotAuditStore, C: ColdBundleStore>(
     hot: &H,
     cold: &C,
     signer: &SigningKey,
-    resolve_vk: impl Fn(KeyId) -> Option<VerifyingKey>,
+    resolve_vk: impl Fn(SignerRole, KeyId) -> Option<VerifyingKey>,
     now_ms: u64,
 ) -> Result<RetentionReport, LogatoError> {
+    if policy.max_retention_days < policy.min_hot_age_days {
+        return Err(LogatoError::Config(
+            "max_retention_days must not be less than min_hot_age_days".to_owned(),
+        ));
+    }
     let mut report = RetentionReport::default();
     let own_vk = signer.verifying_key();
-    let resolve = |kid: KeyId| {
+    let resolve = |role: SignerRole, kid: KeyId| {
         if kid == own_vk.key_id() {
             Some(own_vk)
         } else {
-            resolve_vk(kid)
+            resolve_vk(role, kid)
         }
     };
     let hot_cutoff = now_ms.saturating_sub(u64::from(policy.min_hot_age_days) * MS_PER_DAY);
@@ -269,8 +292,13 @@ pub fn execute_retention_with_keys<H: HotAuditStore, C: ColdBundleStore>(
     //    checkpoint so tampered or gapped hot logs are never sealed as valid.
     let mut checkpoint = hot.latest_checkpoint(log_id)?;
     let mut hot_entries = hot.list_entries(log_id)?;
+    if checkpoint.as_ref().is_some_and(|cp| cp.log_id != log_id)
+        || hot_entries.iter().any(|e| e.log_id != log_id)
+    {
+        return Err(foreign_record());
+    }
     if let Some(cp) = &checkpoint {
-        let cp_vk = resolve(cp.signer_key_id).ok_or_else(|| {
+        let cp_vk = resolve(SignerRole::Authority, cp.signer_key_id).ok_or_else(|| {
             LogatoError::ChainIntegrityViolation("unknown checkpoint signing key".to_owned())
         })?;
         cp.verify(&cp_vk)?;
@@ -280,6 +308,7 @@ pub fn execute_retention_with_keys<H: HotAuditStore, C: ColdBundleStore>(
         let pruned_ranges = hot.list_pruned_summaries(log_id)?;
         verify_audit_chain(&hot_entries, checkpoint.as_ref(), &pruned_ranges, resolve)?;
     }
+    let mut fresh = BTreeSet::new();
     let prefix_len = hot_entries
         .iter()
         .take_while(|e| e.timestamp_ms <= hot_cutoff)
@@ -312,19 +341,16 @@ pub fn execute_retention_with_keys<H: HotAuditStore, C: ColdBundleStore>(
             // only if every entry in it was archived again above. Anything else holds history
             // that the database no longer has, for example after an old backup was restored, so
             // it is kept and the continuity check below reports it.
-            let archived: BTreeSet<[u8; 32]> = sealed
-                .iter()
-                .flat_map(|s| s.entries.iter().map(|e| e.entry_hash))
-                .collect();
             let covered = checkpoint.as_ref().map_or(0, |cp| cp.end_seq);
+            fresh.extend(sealed.iter().map(|s| s.bundle_hash));
+            let archived = hashes(sealed.iter().chain(up_to(&bundles, covered)));
             let mut kept = Vec::with_capacity(bundles.len() + sealed.len());
             for b in bundles {
                 let reproduced = sealed.iter().any(|s| s.bundle_hash == b.bundle_hash);
                 if reproduced {
                     continue;
                 }
-                if b.from_seq > covered
-                    && b.entries.iter().all(|e| archived.contains(&e.entry_hash))
+                if b.to_seq > covered && b.entries.iter().all(|e| archived.contains(&e.entry_hash))
                 {
                     cold.delete_bundle(b.bundle_hash)?;
                 } else {
@@ -353,10 +379,15 @@ pub fn execute_retention_with_keys<H: HotAuditStore, C: ColdBundleStore>(
     //    signed entries, so nothing is deleted on the strength of an unauthenticated header.
     //    Only the oldest part of the archive expires: expiry stops at the first bundle that is
     //    still within retention, so out-of-order timestamps can never open a gap mid-chain.
+    //    An archive outlives the run that made it, so one run with a wrong clock cannot take entries
+    //    out of the database and delete them too.
     let expiry_cutoff = now_ms.saturating_sub(u64::from(policy.max_retention_days) * MS_PER_DAY);
     let mut surviving = Vec::new();
     for b in bundles {
-        if surviving.is_empty() && b.newest_timestamp_ms() < expiry_cutoff {
+        if surviving.is_empty()
+            && b.newest_timestamp_ms() < expiry_cutoff
+            && !fresh.contains(&b.bundle_hash)
+        {
             cold.delete_bundle(b.bundle_hash)?;
             report.expired_bundles += 1;
         } else {
@@ -391,17 +422,18 @@ pub fn execute_retention_with_keys<H: HotAuditStore, C: ColdBundleStore>(
     }
 
     // 4. Continuity: a missing or rejected bundle is reported rather than aborting the run.
-    //    A bundle past the checkpoint is fine if the database still has all of its entries: an
-    //    interrupted run left it, and a later run will use it. Any other one holds history that
-    //    the database has lost.
+    //    A bundle past the checkpoint is fine if its entries are all in the database or in other
+    //    archives: an interrupted run left it, and a later run will use or remove it. Any other one
+    //    holds history that the database has lost.
     let end_seq = checkpoint.as_ref().map_or(0, |cp| cp.end_seq);
-    let in_database: BTreeSet<[u8; 32]> = hot_entries.iter().map(|e| e.entry_hash).collect();
+    let mut kept_elsewhere = hashes(up_to(&remaining, end_seq));
+    kept_elsewhere.extend(hot_entries.iter().map(|e| e.entry_hash));
     remaining.retain(|b| {
-        b.from_seq <= end_seq
+        b.to_seq <= end_seq
             || !b
                 .entries
                 .iter()
-                .all(|e| in_database.contains(&e.entry_hash))
+                .all(|e| kept_elsewhere.contains(&e.entry_hash))
     });
     report.cold_continuity_error = if checkpoint.is_none() && !remaining.is_empty() {
         Some("the archive holds entries that the database does not".to_owned())
@@ -422,7 +454,7 @@ mod tests {
 
     #[test]
     fn a_large_window_is_split() -> Result<(), LogatoError> {
-        let signer = SigningKey::from_seed([1; 32]);
+        let signer = SigningKey::from_seed([1; 32])?;
         let log = LogId::from_bytes([1; 32]);
         let entries = [10, 11, 12, 25]
             .map(|time| {

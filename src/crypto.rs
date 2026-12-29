@@ -56,19 +56,22 @@ pub struct SigningKey {
 impl SigningKey {
     /// Creates a new random key.
     pub fn generate() -> Result<Self, LogatoError> {
-        Ok(Self::from_seed(*Zeroizing::new(random()?)))
+        Self::from_seed(*Zeroizing::new(random()?))
     }
 
-    /// Restores a key from its 32-byte seed.
-    #[must_use]
-    pub fn from_seed(seed: [u8; 32]) -> Self {
+    /// Restores a key from its 32-byte seed. All zeros is an error: it is not a key, but an empty
+    /// record in a secret store.
+    pub fn from_seed(seed: [u8; 32]) -> Result<Self, LogatoError> {
         let seed = Zeroizing::new(seed);
+        if *seed == [0; 32] {
+            return Err(LogatoError::Crypto("the signing key is empty"));
+        }
         let pair = ed25519_compact::KeyPair::from_seed(ed25519_compact::Seed::new(*seed));
-        Self {
+        Ok(Self {
             seed,
             public: VerifyingKey(*pair.pk),
             secret: pair.sk,
-        }
+        })
     }
 
     /// The secret seed, for keeping in a secret store.
@@ -286,7 +289,7 @@ mod tests {
         let hex = |s: &str| LogId::from_hex(s).map(|id| *id.as_bytes());
         let key = SigningKey::from_seed(hex(
             "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
-        )?);
+        )?)?;
         assert_eq!(
             *key.verifying_key().as_bytes(),
             hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")?
@@ -302,10 +305,11 @@ mod tests {
     }
 
     #[test]
-    fn debug_output_hides_secrets() {
-        let signing = format!("{:?}", SigningKey::from_seed([0xab; 32]));
+    fn debug_output_hides_secrets() -> Result<(), LogatoError> {
+        let signing = format!("{:?}", SigningKey::from_seed([0xab; 32])?);
         let encryption = format!("{:?}", EncryptionKey::from_bytes([0xab; 32]));
         assert!(!signing.contains("abab") && !encryption.contains("abab"));
         assert!(!signing.contains("171, 171") && !encryption.contains("171, 171"));
+        Ok(())
     }
 }

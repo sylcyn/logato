@@ -42,14 +42,14 @@ fn a_log_continues_after_reopening_with_saved_keys() -> Result<(), LogatoError> 
     let folder = Folder::new("reopen");
     let saved = Keys::generate()?.to_bytes();
     {
-        let log = Logato::open(folder.db(), "app", Keys::from_bytes(&saved))?;
+        let log = Logato::open(folder.db(), "app", Keys::from_bytes(&saved)?)?;
         log.info("app.started")?;
         log.record(
             &AuditEvent::new(AuditSeverity::Debug, "cache.miss")
                 .with_actor_user(UserId::from_bytes([7; 16])),
         )?;
     }
-    let log = Logato::open(folder.db(), "app", Keys::from_bytes(&saved))?;
+    let log = Logato::open(folder.db(), "app", Keys::from_bytes(&saved)?)?;
     log.warn("login.failed")?;
     assert_eq!(log.verify()?.tip_seq, 3);
     let found = log.query().where_action_prefix("login.").to_vec()?;
@@ -92,7 +92,7 @@ fn other_keys_can_neither_open_nor_continue_the_log() -> Result<(), LogatoError>
 fn changed_and_removed_entries_are_noticed() -> Result<(), LogatoError> {
     let folder = Folder::new("tamper");
     let saved = Keys::generate()?.to_bytes();
-    let open = || Logato::open(folder.db(), "app", Keys::from_bytes(&saved));
+    let open = || Logato::open(folder.db(), "app", Keys::from_bytes(&saved)?);
     let log = open()?;
     for action in ["one", "two", "three"] {
         log.info(action)?;
@@ -109,7 +109,7 @@ fn changed_and_removed_entries_are_noticed() -> Result<(), LogatoError> {
 
     // After a restart only the saved anchor can tell.
     open()?.verify()?;
-    assert!(Logato::open_at(folder.db(), "app", Keys::from_bytes(&saved), anchor).is_err());
+    assert!(Logato::open_at(folder.db(), "app", Keys::from_bytes(&saved)?, anchor).is_err());
 
     // A gap is always noticed.
     sql(
@@ -142,15 +142,15 @@ fn archiving_keeps_the_log_valid_and_open() -> Result<(), LogatoError> {
     let (mut seed, mut key) = ([0; 32], [0; 32]);
     seed.copy_from_slice(&saved[..32]);
     key.copy_from_slice(&saved[32..]);
-    let old = AuditLogger::builder(LogId::named("app"), SigningKey::from_seed(seed))
+    let old = AuditLogger::builder(LogId::named("app"), SigningKey::from_seed(seed)?)
         .encrypted_with(EncryptionKey::from_bytes(key))
         .with_clock(|| 1_000)
-        .write_to(Arc::new(SqliteAuditSink::open_file(folder.db())?))
+        .write_to(SqliteAuditSink::open_file(folder.db())?)
         .build()?;
     old.info("old.one")?;
     old.info("old.two")?;
     drop(old);
-    let log = Logato::open(folder.db(), "app", Keys::from_bytes(&saved))?;
+    let log = Logato::open(folder.db(), "app", Keys::from_bytes(&saved)?)?;
     log.info("new")?;
     let policy = RetentionPolicy::builder()
         .min_hot_age_days(1)
@@ -162,7 +162,7 @@ fn archiving_keeps_the_log_valid_and_open() -> Result<(), LogatoError> {
     let anchor = log.anchor()?;
     drop(log);
 
-    let log = Logato::open_at(folder.db(), "app", Keys::from_bytes(&saved), anchor)?;
+    let log = Logato::open_at(folder.db(), "app", Keys::from_bytes(&saved)?, anchor)?;
     log.info("after")?;
     assert_eq!(log.verify()?.tip_seq, 4);
     Ok(())
@@ -191,14 +191,14 @@ fn old_entries_leave_at_once() -> RetentionPolicy {
 fn an_unknown_signer_is_refused_instead_of_breaking_the_log() -> Result<(), LogatoError> {
     let folder = Folder::new("signer");
     let saved = Keys::generate()?.to_bytes();
-    let log = Logato::open(folder.db(), "app", Keys::from_bytes(&saved))?;
+    let log = Logato::open(folder.db(), "app", Keys::from_bytes(&saved)?)?;
     log.info("one")?;
     let event = AuditEvent::new(AuditSeverity::Info, "two");
     let stranger = SigningKey::generate()?;
     assert!(log.logger().log_signed_by(&event, &stranger).is_err());
     assert_eq!(log.verify()?.tip_seq, 1);
     drop(log);
-    Logato::open(folder.db(), "app", Keys::from_bytes(&saved))?;
+    Logato::open(folder.db(), "app", Keys::from_bytes(&saved)?)?;
     Ok(())
 }
 
@@ -206,7 +206,7 @@ fn an_unknown_signer_is_refused_instead_of_breaking_the_log() -> Result<(), Loga
 fn a_second_copy_of_an_open_log_cannot_add_entries_out_of_place() -> Result<(), LogatoError> {
     let folder = Folder::new("second");
     let saved = Keys::generate()?.to_bytes();
-    let open = || Logato::open(folder.db(), "app", Keys::from_bytes(&saved));
+    let open = || Logato::open(folder.db(), "app", Keys::from_bytes(&saved)?);
     let first = open()?;
     first.info("one")?;
     let second = open()?;
@@ -261,7 +261,7 @@ fn archives_survive_a_lost_database() -> Result<(), LogatoError> {
             .map_err(|e| LogatoError::Storage(e.to_string()))
     };
     for (name, expected) in [("first.db", 1), ("second.db", 2)] {
-        let log = Logato::open(folder.0.join(name), "app", Keys::from_bytes(&saved))?;
+        let log = Logato::open(folder.0.join(name), "app", Keys::from_bytes(&saved)?)?;
         log.info(name)?;
         let report = log.compact(&archive, old_entries_leave_at_once())?;
         assert_eq!(files()?, expected);
@@ -446,6 +446,13 @@ fn settings_cannot_weaken_the_log_past_the_limits() -> Result<(), LogatoError> {
             archive: archive(364),
             ..good.clone()
         },
+        Settings {
+            archive: archive(730).map(|archive| ArchiveSettings {
+                min_hot_age_days: 731,
+                ..archive
+            }),
+            ..good.clone()
+        },
         Settings::new(folder.db(), ""),
         Settings::new("", "app"),
     ];
@@ -505,8 +512,30 @@ fn settings_files_are_read_strictly() {
         read(r#"{"path": "a.db", "name": "a"}"#).ok(),
         Some(Settings::new("a.db", "a"))
     );
+    assert_eq!(
+        read(r#"{"path": "a.db", "name": "a", "archive": null}"#).ok(),
+        Some(Settings::new("a.db", "a"))
+    );
+    for (name, severity) in [
+        ("debug", AuditSeverity::Debug),
+        ("notice", AuditSeverity::Notice),
+        ("warning", AuditSeverity::Warning),
+        ("critical", AuditSeverity::Critical),
+    ] {
+        let read = read(&full.replacen("info", name, 1)).ok();
+        assert_eq!(
+            read.map(|settings| settings.minimum_severity),
+            Some(severity)
+        );
+    }
     for (from, to) in [
         ("minimum_severity", "minimum_severty"),
+        ("\"info\"", "\"Info\""),
+        ("\"folder\": \"data/archive\",", ""),
+        ("730", "730, \"max_retention_days\": 1"),
+        ("730", "null"),
+        ("730", "4294967296"),
+        ("\"data/audit.db\"", "null"),
         ("min_hot_age_days", "min_hot_days"),
         ("\"info\"", "\"information\""),
         ("\"info\"", "2"),
@@ -734,7 +763,7 @@ fn a_plaintext_file_copies_what_the_log_holds() -> Result<(), Box<dyn std::error
     let saved = Keys::generate()?.to_bytes();
     let hostile = "line\nbreak \"}{";
     {
-        let log = Logato::open(folder.db(), "app", Keys::from_bytes(&saved))?;
+        let log = Logato::open(folder.db(), "app", Keys::from_bytes(&saved)?)?;
         log.info("before.copy")?;
         let log = log
             .with_plaintext_file(&copy)?
@@ -745,7 +774,7 @@ fn a_plaintext_file_copies_what_the_log_holds() -> Result<(), Box<dyn std::error
         job.finish()?;
     }
     // A later run continues the same file.
-    let log = Logato::open(folder.db(), "app", Keys::from_bytes(&saved))?;
+    let log = Logato::open(folder.db(), "app", Keys::from_bytes(&saved)?)?;
     let log = log.with_plaintext_file(&copy)?;
     log.info("second.run")?;
 

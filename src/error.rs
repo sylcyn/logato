@@ -6,6 +6,7 @@ use crate::domain::SignedAuditEntry;
 
 /// Errors returned by `logato` audit logging, verification, sink I/O, and retention compaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LogatoError {
     /// Signing, verification, encryption or decryption failed.
     Crypto(&'static str),

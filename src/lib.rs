@@ -36,6 +36,8 @@ mod json;
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 mod logato;
 mod logger;
+#[cfg(all(feature = "postgres", not(target_arch = "wasm32")))]
+mod postgres_sink;
 #[cfg(kani)]
 mod proofs;
 mod query;
@@ -55,17 +57,25 @@ pub use async_sink::{AsyncAuditSink, BackpressurePolicy};
 pub use crypto::{EncryptionKey, SigningKey, VerifyingKey};
 pub use domain::{
     AttrValue, AuditBundle, AuditChainTip, AuditCheckpoint, AuditEvent, AuditPayloadMode,
-    AuditSeverity, ChainAnchor, MAX_EVENT_BYTES, PrunedRangeSummary, SignedAuditEntry, SpanBookend,
-    verify_audit_chain, verify_bundle_continuity, verify_no_rollback,
+    AuditSeverity, ChainAnchor, MAX_EVENT_BYTES, PrunedRangeSummary, SignedAuditEntry, SignerRole,
+    SpanBookend, verify_audit_chain, verify_bundle_continuity, verify_no_rollback,
 };
 pub use error::LogatoError;
 pub use id::{DeviceId, KeyId, LogId, SpanId, TraceId, UserId};
 pub use logger::{AuditLogger, AuditLoggerBuilder};
+/// The version that [`PostgresAuditSink`] uses.
+#[cfg(all(feature = "postgres", not(target_arch = "wasm32")))]
+pub use postgres;
+#[cfg(all(feature = "postgres", not(target_arch = "wasm32")))]
+pub use postgres_sink::PostgresAuditSink;
 pub use query::{AuditQuery, AuditQueryResult, AuditRecord, DEFAULT_MAX_SCANNED_ENTRIES};
 pub use retention::{
     RetentionPolicy, RetentionPolicyBuilder, RetentionReport, VerifiedBundles, execute_retention,
     execute_retention_with_keys, load_verified_bundles,
 };
+/// The version that [`SharedSqliteConnection`] belongs to.
+#[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
+pub use rusqlite;
 #[cfg(not(target_arch = "wasm32"))]
 pub use sinks::FileColdBundleStore;
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]

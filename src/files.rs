@@ -3,7 +3,7 @@
 //! Unix uses modes `0600` and `0700`. Windows names the current user as owner and as the only one
 //! in a protected access list. Other systems are refused rather than given default permissions.
 
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -80,6 +80,15 @@ pub fn open_plaintext_log(path: &Path) -> io::Result<std::fs::File> {
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
+    // A crash can leave half a line. The next entry must not join it.
+    if !start.is_empty() {
+        let mut last = [0];
+        (&file).seek(io::SeekFrom::End(-1))?;
+        (&file).read_exact(&mut last)?;
+        if last != *b"\n" {
+            (&file).write_all(b"\n")?;
+        }
+    }
     Ok(file)
 }
 
@@ -145,10 +154,16 @@ mod platform {
     /// Creates any missing components of `parent` with mode `0700`. Directories that already
     /// exist keep their current mode.
     pub fn create_private_dirs(parent: &Path) -> io::Result<()> {
+        let missing: Vec<_> = parent
+            .ancestors()
+            .take_while(|dir| !dir.as_os_str().is_empty() && !dir.exists())
+            .collect();
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(parent)
+            .create(parent)?;
+        // Or a power failure could lose the new folders and what was just saved in them.
+        missing.into_iter().try_for_each(sync_parent_dir)
     }
 
     /// Flushes the directory entry created by the rename so the new file survives a crash.
@@ -716,7 +731,12 @@ pub mod windows {
         }
         wide.push(0);
         let handle = create_new(&wide, &sd.as_security_attributes())?;
-        write_and_flush_win_handle(handle.0, sd.dacl_ptr()?, &[])?;
+        if let Err(err) = write_and_flush_win_handle(handle.0, sd.dacl_ptr()?, &[]) {
+            // Otherwise the next attempt would find this file and use it without protection.
+            drop(handle);
+            let _ = std::fs::remove_file(&path);
+            return Err(err);
+        }
         let raw = std::mem::ManuallyDrop::new(handle).0;
         // SAFETY: CREATE_NEW succeeded and ownership transfers exclusively to File.
         Ok(unsafe { std::fs::File::from_raw_handle(raw) })
@@ -818,13 +838,12 @@ mod tests {
 
     #[test]
     fn a_readable_log_is_private_and_never_opens_another_file() -> io::Result<()> {
-        use std::io::Write;
         let dir = std::env::temp_dir().join(format!("logato-readable-{}", std::process::id()));
         let path = dir.join("new/log.jsonl");
         for line in [&br#"{"@t":"1"}"#[..], br#"{"@t":"2"}"#] {
             open_plaintext_log(&path)?.write_all(line)?;
         }
-        assert_eq!(std::fs::read(&path)?, br#"{"@t":"1"}{"@t":"2"}"#);
+        assert_eq!(std::fs::read(&path)?, b"{\"@t\":\"1\"}\n{\"@t\":\"2\"}");
         #[cfg(windows)]
         assert!(windows::read_file_dacl_sddl(&path)?.contains("D:P"));
         #[cfg(unix)]

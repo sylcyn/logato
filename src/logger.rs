@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use crate::async_sink::{AsyncAuditSink, BackpressurePolicy};
 use crate::crypto::{EncryptionKey, SigningKey, VerifyingKey, same};
 use crate::domain::{
-    AttrValue, AuditEvent, AuditSeverity, ChainAnchor, SignedAuditEntry, seq_after, shorthands,
+    AttrValue, AuditEvent, AuditSeverity, ChainAnchor, SignedAuditEntry, SignerRole, seq_after,
+    shorthands,
 };
 use crate::error::LogatoError;
 use crate::id::{KeyId, LogId, TraceId};
@@ -40,11 +41,11 @@ struct StoredHead {
 fn verified_stored_head<H: HotAuditStore>(
     store: &H,
     log_id: LogId,
-    resolve_vk: impl Fn(KeyId) -> Option<VerifyingKey>,
+    resolve_vk: impl Fn(SignerRole, KeyId) -> Option<VerifyingKey>,
 ) -> Result<StoredHead, LogatoError> {
     let mut checkpoint_tip = (0u64, [0u8; 32]);
     if let Some(cp) = store.latest_checkpoint(log_id)? {
-        let vk = resolve_vk(cp.signer_key_id).ok_or_else(|| {
+        let vk = resolve_vk(SignerRole::Authority, cp.signer_key_id).ok_or_else(|| {
             LogatoError::ChainIntegrityViolation("unknown checkpoint signing key".to_owned())
         })?;
         cp.verify(&vk)?;
@@ -57,7 +58,7 @@ fn verified_stored_head<H: HotAuditStore>(
                 entry.seq
             )));
         }
-        let vk = resolve_vk(entry.signer_key_id).ok_or_else(|| {
+        let vk = resolve_vk(SignerRole::Entry, entry.signer_key_id).ok_or_else(|| {
             LogatoError::ChainIntegrityViolation(format!(
                 "unknown signer key for entry {}",
                 entry.seq
@@ -116,6 +117,20 @@ enum PayloadSecurity {
 }
 
 /// Gives the current time in milliseconds since 1970.
+fn registered_key(
+    signers: &[VerifyingKey],
+    authorities: &[VerifyingKey],
+    role: SignerRole,
+    key_id: KeyId,
+) -> Option<VerifyingKey> {
+    let signers = match role {
+        SignerRole::Entry => signers,
+        SignerRole::Authority => &[],
+    };
+    let mut keys = authorities.iter().chain(signers).copied();
+    keys.find(|vk| vk.key_id() == key_id)
+}
+
 type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -148,6 +163,7 @@ pub struct AuditLoggerBuilder {
     /// `(seq, entry_hash, timestamp_ms)` of the entry the chain continues from.
     initial_tip: (u64, [u8; 32], u64),
     trusted_signers: Vec<VerifyingKey>,
+    previous_authorities: Vec<VerifyingKey>,
     clock: Option<Clock>,
     default_attributes: BTreeMap<String, AttrValue>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -155,24 +171,33 @@ pub struct AuditLoggerBuilder {
 }
 
 impl AuditLoggerBuilder {
-    /// Registers an additional key whose signatures this logger accepts when it verifies stored
-    /// entries (on resume and during [`AuditLogger::compact_and_prune`]): a per-actor key used
-    /// with [`AuditLogger::log_signed_by`], or a previous authority key after a rotation.
+    /// Lets the holder of this key sign entries with [`AuditLogger::log_signed_by`]. The key counts
+    /// for entries only, so its holder cannot sign away what other people did.
     #[must_use]
     pub fn with_trusted_signer(mut self, verifying_key: VerifyingKey) -> Self {
         self.trusted_signers.push(verifying_key);
         self
     }
 
-    fn resolve_key(&self, key_id: KeyId) -> Option<VerifyingKey> {
+    /// Accepts what this key signed when it was the logger's own key, before it was replaced. That
+    /// includes archives and checkpoints, so never use it for another person's key.
+    #[must_use]
+    pub fn with_previous_authority(mut self, verifying_key: VerifyingKey) -> Self {
+        self.previous_authorities.push(verifying_key);
+        self
+    }
+
+    fn resolve_key(&self, role: SignerRole, key_id: KeyId) -> Option<VerifyingKey> {
         let own = self.signer.verifying_key();
         if own.key_id() == key_id {
             return Some(own);
         }
-        self.trusted_signers
-            .iter()
-            .copied()
-            .find(|vk| vk.key_id() == key_id)
+        registered_key(
+            &self.trusted_signers,
+            &self.previous_authorities,
+            role,
+            key_id,
+        )
     }
 
     /// Sets the minimum [`AuditSeverity`] recorded (events below this threshold are skipped).
@@ -197,9 +222,11 @@ impl AuditLoggerBuilder {
     }
 
     /// Adds a pluggable [`AuditSink`] to the fan-out pipeline (chainable for multiple sinks).
+    ///
+    /// To keep using the sink yourself, put it in an [`Arc`] and pass a clone.
     #[must_use]
-    pub fn write_to(mut self, sink: Arc<dyn AuditSink>) -> Self {
-        self.sinks.push(sink);
+    pub fn write_to(mut self, sink: impl AuditSink + 'static) -> Self {
+        self.sinks.push(Arc::new(sink));
         self
     }
 
@@ -209,12 +236,12 @@ impl AuditLoggerBuilder {
     #[must_use]
     pub fn write_to_async(
         mut self,
-        sink: Arc<dyn AuditSink>,
+        sink: impl AuditSink + 'static,
         capacity: usize,
         policy: BackpressurePolicy,
     ) -> Self {
         let wrapped = Arc::new(AsyncAuditSink::new(sink, capacity, policy));
-        self.sinks.push(Arc::clone(&wrapped) as Arc<dyn AuditSink>);
+        self.sinks.push(wrapped.clone());
         self.async_sinks.push(wrapped);
         self
     }
@@ -230,7 +257,8 @@ impl AuditLoggerBuilder {
     /// a validly signed entry. Detecting truncation requires an anchor kept outside the
     /// database; see [`Self::resume_with_anchor`].
     pub fn resume_from<H: HotAuditStore>(mut self, store: &H) -> Result<Self, LogatoError> {
-        let head = verified_stored_head(store, self.log_id, |kid| self.resolve_key(kid))?;
+        let head =
+            verified_stored_head(store, self.log_id, |role, kid| self.resolve_key(role, kid))?;
         self.initial_tip = (head.tip.0, head.tip.1, head.tip_timestamp_ms);
         Ok(self)
     }
@@ -251,7 +279,8 @@ impl AuditLoggerBuilder {
         store: &H,
         expected: ChainAnchor,
     ) -> Result<Self, LogatoError> {
-        let head = verified_stored_head(store, self.log_id, |kid| self.resolve_key(kid))?;
+        let head =
+            verified_stored_head(store, self.log_id, |role, kid| self.resolve_key(role, kid))?;
         if head.tip.0 < expected.seq {
             return Err(LogatoError::RollbackDetected {
                 expected_min_seq: expected.seq,
@@ -350,6 +379,11 @@ impl AuditLoggerBuilder {
                 ));
             }
         };
+        if self.sinks.is_empty() {
+            return Err(LogatoError::Config(
+                "add a sink with write_to(...), or nothing would be recorded".to_owned(),
+            ));
+        }
         if cfg!(target_arch = "wasm32") && self.clock.is_none() {
             return Err(LogatoError::Config(
                 "set a clock with with_clock(...)".to_owned(),
@@ -366,6 +400,7 @@ impl AuditLoggerBuilder {
             retention: self.retention,
             tip: Mutex::new(self.initial_tip),
             trusted_signers: self.trusted_signers,
+            previous_authorities: self.previous_authorities,
             compaction: Mutex::new(()),
             clock: self.clock,
             default_attributes: self.default_attributes,
@@ -388,6 +423,7 @@ pub struct AuditLogger {
     /// `(seq, entry_hash, timestamp_ms)` of the newest entry in the chain.
     tip: Mutex<(u64, [u8; 32], u64)>,
     trusted_signers: Vec<VerifyingKey>,
+    previous_authorities: Vec<VerifyingKey>,
     /// Held while entries move to the archive, so two runs cannot work from different views.
     compaction: Mutex<()>,
     /// The system clock is used when there is none.
@@ -423,6 +459,7 @@ impl AuditLogger {
             retention: RetentionPolicy::default(),
             initial_tip: (0, [0u8; 32], 0),
             trusted_signers: Vec::new(),
+            previous_authorities: Vec::new(),
             clock: None,
             default_attributes: BTreeMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -484,6 +521,12 @@ impl AuditLogger {
     /// previous entry's timestamp (for example after it was set back), the entry records the
     /// previous entry's timestamp instead. After resuming from a store whose entries have all
     /// been compacted into cold bundles, the first new entry uses the clock as it is.
+    ///
+    /// So one entry recorded while the clock is far ahead gives every later entry that time too, until
+    /// the clock catches up.
+    ///
+    /// Sinks that store entries are written first. If all of them fail, nothing was recorded and the
+    /// error is theirs. If some sinks fail, the error is [`LogatoError::PartialWrite`].
     pub fn log(&self, event: &AuditEvent) -> Result<Option<SignedAuditEntry>, LogatoError> {
         self.log_signed_by(event, &self.default_signer)
     }
@@ -523,30 +566,25 @@ impl AuditLogger {
         AuditTraceBuilder::child_of(self, parent, name)
     }
 
-    /// Flushes all background sinks registered via [`AuditLoggerBuilder::write_to_async`].
-    /// Reaches every one, then returns the first error.
+    /// Flushes every sink, then returns the first error.
     pub fn flush(&self) -> Result<(), LogatoError> {
-        #[cfg(not(target_arch = "wasm32"))]
-        return self
-            .async_sinks
+        self.sinks
             .iter()
-            .map(|sink| sink.flush())
-            .fold(Ok(()), Result::and);
-        #[cfg(target_arch = "wasm32")]
-        Ok(())
+            .map(AuditSink::flush)
+            .fold(Ok(()), Result::and)
     }
 
-    /// Flushes and cleanly shuts down all background sinks registered via
-    /// [`AuditLoggerBuilder::write_to_async`]. Reaches every one, then returns the first error.
+    /// Flushes every sink and shuts down those added with
+    /// [`AuditLoggerBuilder::write_to_async`], then returns the first error.
     pub fn close_and_flush(&self) -> Result<(), LogatoError> {
+        let flushed = self.flush();
         #[cfg(not(target_arch = "wasm32"))]
-        return self
+        let flushed = self
             .async_sinks
             .iter()
             .map(|sink| sink.close_and_flush())
-            .fold(Ok(()), Result::and);
-        #[cfg(target_arch = "wasm32")]
-        Ok(())
+            .fold(flushed, Result::and);
+        flushed
     }
 
     /// Logs an [`AuditEvent`] signed with the acting person's own [`SigningKey`], so whoever runs
@@ -625,21 +663,31 @@ impl AuditLogger {
         let mut succeeded_sinks = 0usize;
         let mut failed_sink_indices = Vec::new();
         let mut first_err: Option<LogatoError> = None;
-        for (sink_idx, sink) in self.sinks.iter().enumerate() {
-            match sink.write_entry(&entry) {
-                Ok(()) => succeeded_sinks += 1,
-                Err(err) => {
-                    failed_sink_indices.push(sink_idx);
-                    if first_err.is_none() {
-                        first_err = Some(err);
+        // Stores go first. If none of them keeps the entry, the others never see it and its number
+        // is used again: a display that accepted it must not leave a gap in every store.
+        let (stores, others): (Vec<_>, Vec<_>) =
+            (0..self.sinks.len()).partition(|&index| self.sinks[index].acknowledges_delivery());
+        for group in [stores, others] {
+            for index in group {
+                match self.sinks[index].write_entry(&entry) {
+                    Ok(()) => succeeded_sinks += 1,
+                    Err(err) => {
+                        failed_sink_indices.push(index);
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
                     }
                 }
             }
+            if first_err.is_some() && succeeded_sinks == 0 {
+                break;
+            }
         }
+        failed_sink_indices.sort_unstable();
 
-        // Advance the chain tip whenever zero sinks exist or at least one sink accepted `entry`
-        // so subsequent events never fork or collide on `entry.seq` after a partial fan-out error.
-        if self.sinks.is_empty() || succeeded_sinks > 0 {
+        // Advance the chain tip when a sink accepted `entry`, so subsequent events never fork or
+        // collide on `entry.seq` after a partial fan-out error.
+        if succeeded_sinks > 0 {
             *tip_guard = (entry.seq, entry.entry_hash, entry.timestamp_ms);
             #[cfg(not(target_arch = "wasm32"))]
             self.copy_as_plaintext(&entry, event);
@@ -681,23 +729,25 @@ impl AuditLogger {
     /// Executes tiered retention (`Hot -> Cold Bundles -> Hard Expiry` + optional signed thinning)
     /// signed by this logger's authority key.
     ///
-    /// Stored entries, checkpoints, and bundles are accepted when signed by this logger's key or
-    /// a key registered with [`AuditLoggerBuilder::with_trusted_signer`].
+    /// Accepts what was signed by this logger's key and by keys registered with
+    /// [`AuditLoggerBuilder::with_trusted_signer`] (entries only) and
+    /// [`AuditLoggerBuilder::with_previous_authority`].
     pub fn compact_and_prune<H: HotAuditStore, C: ColdBundleStore>(
         &self,
         hot: &H,
         cold: &C,
     ) -> Result<RetentionReport, LogatoError> {
-        self.compact_and_prune_with_keys(hot, cold, |_| None)
+        self.compact_and_prune_with_keys(hot, cold, |_, _| None)
     }
 
     /// Like [`Self::compact_and_prune`], additionally resolving signer keys through `resolve_vk`
-    /// (for example a directory of per-user verifying keys).
+    /// (for example a directory of per-user verifying keys). Return a key only for the
+    /// [`SignerRole`] that it may have.
     pub fn compact_and_prune_with_keys<H: HotAuditStore, C: ColdBundleStore>(
         &self,
         hot: &H,
         cold: &C,
-        resolve_vk: impl Fn(KeyId) -> Option<VerifyingKey>,
+        resolve_vk: impl Fn(SignerRole, KeyId) -> Option<VerifyingKey>,
     ) -> Result<RetentionReport, LogatoError> {
         self.compact_as(self.retention, hot, cold, resolve_vk)
     }
@@ -714,7 +764,7 @@ impl AuditLogger {
         policy: RetentionPolicy,
         hot: &H,
         cold: &C,
-        resolve_vk: impl Fn(KeyId) -> Option<VerifyingKey>,
+        resolve_vk: impl Fn(SignerRole, KeyId) -> Option<VerifyingKey>,
     ) -> Result<RetentionReport, LogatoError> {
         let _one_at_a_time = self.pause_compaction();
         execute_retention_with_keys(
@@ -723,12 +773,9 @@ impl AuditLogger {
             hot,
             cold,
             &self.default_signer,
-            |kid| {
-                self.trusted_signers
-                    .iter()
-                    .copied()
-                    .find(|vk| vk.key_id() == kid)
-                    .or_else(|| resolve_vk(kid))
+            |role, kid| {
+                registered_key(&self.trusted_signers, &self.previous_authorities, role, kid)
+                    .or_else(|| resolve_vk(role, kid))
             },
             self.now()?,
         )

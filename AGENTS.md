@@ -42,6 +42,7 @@ Explain the choice, recommend one and ask. Do not decide these silently:
 | Follow one job from start to end | [`start_trace`](README.md#trace-a-job) |
 | Read the log while developing | [`with_plaintext_file`](README.md#read-the-log-while-you-develop) |
 | Let users change settings in a file | [`Settings`](README.md#read-settings-from-a-file) |
+| Keep entries in PostgreSQL, for a program on several servers | [`PostgresAuditSink`](README.md#postgresql) |
 | Write to other places, or let several people sign | [`AuditLogger`](README.md#the-full-logger) |
 
 ## Write good events
@@ -109,3 +110,9 @@ cargo test --locked --no-default-features
 ```
 
 If you change the encoding, hashing or checking of entries, also run the [proofs](README.md#proofs).
+If you change `src/postgres_sink.rs` or a trait in `src/sinks.rs`, start a PostgreSQL server that holds
+nothing important, name it in `LOGATO_TEST_POSTGRES`, and run:
+
+```sh
+cargo test --locked --features postgres --test postgres -- --ignored
+```

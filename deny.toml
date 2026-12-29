@@ -17,6 +17,10 @@ allow = [
 multiple-versions = "deny"
 wildcards = "deny"
 highlight = "all"
+skip = [
+    { crate = "fallible-iterator@0.2", reason = "The PostgreSQL and SQLite drivers need different versions" },
+    { crate = "wasi@0.11.1", reason = "Only used on WASI, where the PostgreSQL sink is left out" },
+]
 
 [sources]
 unknown-registry = "deny"

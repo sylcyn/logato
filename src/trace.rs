@@ -75,7 +75,13 @@ pub(crate) fn bound_trace_event(event: &AuditEvent) -> Result<AuditEvent, Logato
             "traced event target exceeds {MAX_TRACE_TARGET_BYTES} bytes"
         )));
     }
-    if event.attributes.len() > MAX_TRACE_ATTRS_PER_EVENT {
+    // The end of a trace carries up to two attributes of its own. Without room for them, a trace with
+    // many default attributes could start but never end.
+    let own = match event.bookend() {
+        None | Some(SpanBookend::Started) => 0,
+        Some(_) => 2,
+    };
+    if event.attributes.len() > MAX_TRACE_ATTRS_PER_EVENT + own {
         return Err(LogatoError::Config(format!(
             "traced event carries more than {MAX_TRACE_ATTRS_PER_EVENT} attributes"
         )));
@@ -647,7 +653,8 @@ impl<'a> AuditTrace<'a> {
     /// non-sensitive `error_code` attribute (e.g. `"relay_unreachable"`) instead of error text.
     ///
     /// `code` must be 1 to [`MAX_TRACE_FAILURE_CODE_BYTES`] bytes of ASCII letters, digits, `_`,
-    /// `-`, `.` or `:`; anything else is rejected so free-form text cannot slip through.
+    /// `-`, `.` or `:`. With any other code the failure is recorded without it, and this returns an
+    /// error.
     pub fn fail_with_code(mut self, code: &str) -> Result<Option<SignedAuditEntry>, LogatoError> {
         let valid = !code.is_empty()
             && code.len() <= MAX_TRACE_FAILURE_CODE_BYTES
@@ -655,6 +662,7 @@ impl<'a> AuditTrace<'a> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'));
         if !valid {
+            self.close(AuditSeverity::Warning, SpanBookend::Failed, None)?;
             return Err(LogatoError::Config(
                 "failure code must be a short ASCII identifier".to_owned(),
             ));
@@ -708,6 +716,7 @@ pub enum TraceStatus {
 ///
 /// The `Debug` output never prints `failure_reason`, which may hold raw error text.
 #[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TraceSummary {
     /// Shared trace identifier.
     pub trace_id: TraceId,

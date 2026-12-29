@@ -10,7 +10,7 @@ use crate::codec::{Malformed, WireDecoder, WireEncoder};
 use crate::crypto::VerifyingKey;
 use crate::domain::{
     AuditBundle, AuditCheckpoint, AuditPayloadMode, AuditSeverity, PrunedRangeSummary,
-    SignedAuditEntry, bridge_pruned, checkpoint_message, entry_message, pruned_message,
+    SignedAuditEntry, SignerRole, bridge_pruned, checkpoint_message, entry_message, pruned_message,
     verify_audit_chain,
 };
 use crate::error::LogatoError;
@@ -50,7 +50,7 @@ fn no_text(_: core::fmt::Arguments<'_>) -> String {
     String::new()
 }
 
-fn resolve(_: KeyId) -> Option<VerifyingKey> {
+fn resolve(_: SignerRole, _: KeyId) -> Option<VerifyingKey> {
     Some(VerifyingKey::from_bytes([1; 32]))
 }
 

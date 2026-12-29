@@ -2,6 +2,8 @@
 //! vs explicit plaintext opt-in, dual-key signing, tamper/rollback detection, tiered cold-bundle
 //! compaction, opt-in signed thinning, and optional SQLite storage.
 
+#![allow(clippy::unwrap_used)]
+
 use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 
@@ -102,7 +104,7 @@ fn multi_sink_encrypted_and_opt_in_plaintext_with_tamper_and_rollback_checks()
     // Offline verification with key resolver succeeds and decrypts inner events.
     let auth_vk = logger.verifying_key();
     let admin_vk = admin_kp.verifying_key();
-    let resolve = |kid| {
+    let resolve = |_, kid| {
         if kid == auth_vk.key_id() {
             Some(auth_vk)
         } else if kid == admin_vk.key_id() {
@@ -189,22 +191,25 @@ fn tiered_compaction_cold_bundles_hard_expiry_and_opt_in_signed_thinning() -> Re
 
     // Run compaction at day 190:
     // - Entries <= day 160 move into weekly cold bundles & leave hot storage behind a signed checkpoint.
-    // - Bundles whose newest entry < day 70 expire past `max_retention_days = 120`.
+    // - Bundles whose newest entry < day 70 expire past `max_retention_days = 120`, in the next run.
     // - Alternate aged surviving bundles get thinned with signed `PrunedRangeSummary` attestations!
     at(190 * DAY_MS);
     let report = logger.compact_and_prune(hot.as_ref(), &cold)?;
     assert!(report.bundled_entries > 20);
     assert!(report.created_bundles >= 10);
-    assert!(report.expired_bundles >= 1);
+    assert_eq!(report.expired_bundles, 0);
     assert!(report.thinned_bundles >= 1);
     assert_eq!(report.cold_continuity_error, None);
+    let second = logger.compact_and_prune(hot.as_ref(), &cold)?;
+    assert!(second.expired_bundles >= 1);
+    assert_eq!(second.cold_continuity_error, None);
     let checkpoint = report
         .updated_checkpoint
         .ok_or(LogatoError::InvalidEncoding)?;
 
     // Remaining hot entries verify cleanly starting from the signed checkpoint anchor!
     let auth_vk = logger.verifying_key();
-    let resolve = |kid| (kid == auth_vk.key_id()).then_some(auth_vk);
+    let resolve = |_, kid| (kid == auth_vk.key_id()).then_some(auth_vk);
     let hot_remaining = hot.list_entries(LOG)?;
     assert_ne!(hot_remaining.len(), 0);
     let hot_tip = verify_audit_chain(&hot_remaining, Some(&checkpoint), &[], resolve)?;
@@ -291,7 +296,7 @@ fn sqlite_audit_sink_persists_resumes_and_compacts_cleanly() -> Result<(), Logat
     assert_eq!(cp.end_seq, 1);
 
     let entries = sink.list_entries(LOG)?;
-    let tip = verify_audit_chain(&entries, Some(&cp), &[], |kid| {
+    let tip = verify_audit_chain(&entries, Some(&cp), &[], |_, kid| {
         (kid == auth_vk.key_id()).then_some(auth_vk)
     })?;
     assert_eq!(tip.tip_seq, 2);
@@ -327,7 +332,11 @@ fn closing_reaches_every_destination_after_one_fails() -> Result<(), LogatoError
     assert!(matches!(logger.flush(), Err(LogatoError::Storage(e)) if e == "disk full"));
     assert_eq!(healthy.list_entries(LOG)?.len(), 1);
     at(2);
-    logger.info("app.stopped")?;
+    // The failed destination stays failed, and the caller hears it at once.
+    assert!(matches!(
+        logger.info("app.stopped"),
+        Err(LogatoError::PartialWrite { .. })
+    ));
     assert!(matches!(logger.close_and_flush(), Err(LogatoError::Storage(e)) if e == "disk full"));
     assert_eq!(healthy.list_entries(LOG)?.len(), 2);
     // Every destination is closed now. An open one would make this a partial write.
@@ -373,7 +382,7 @@ fn async_audit_sink_block_mode_flushes_all_entries_and_surfaces_sink_errors()
     let entries = hot.list_entries(LOG)?;
     assert_eq!(entries.len(), 20);
     let vk = logger.verifying_key();
-    let tip = verify_audit_chain(&entries, None, &[], |kid| {
+    let tip = verify_audit_chain(&entries, None, &[], |_, kid| {
         (kid == vk.key_id()).then_some(vk)
     })?;
     assert_eq!(tip.tip_seq, 20);
@@ -646,7 +655,7 @@ fn partial_sink_failure_advances_tip_without_forking_and_memory_rejects_duplicat
     let flaky_entries = flaky.inner.list_entries(LOG)?;
     assert_eq!(entries.len(), 2);
     assert_eq!(flaky_entries, entries);
-    verify_audit_chain(&entries, None, &[], |_| Some(vk))?;
+    verify_audit_chain(&entries, None, &[], |_, _| Some(vk))?;
 
     // Attempting to overwrite an existing sequence in MemoryAuditSink fails closed!
     assert!(matches!(
@@ -974,7 +983,7 @@ fn trace_encoding_zero_ciphertext_leakage_and_fail_closed_validation() -> Result
 }
 
 fn seeded_signer(seed: u8) -> SigningKey {
-    SigningKey::from_seed([seed; 32])
+    SigningKey::from_seed([seed; 32]).unwrap()
 }
 
 /// Builds a plaintext hash-chained run of entries signed by `signer`, one per timestamp.
@@ -1039,7 +1048,7 @@ fn retention_accepts_entries_signed_by_other_trusted_keys() -> Result<(), Logato
         Err(LogatoError::ChainIntegrityViolation(_))
     ));
 
-    let resolve = move |kid| (kid == admin_vk.key_id()).then_some(admin_vk);
+    let resolve = move |_, kid| (kid == admin_vk.key_id()).then_some(admin_vk);
     at(5 * DAY_MS);
     let report = logger.compact_and_prune_with_keys(hot.as_ref(), &cold, resolve)?;
     assert_eq!(report.bundled_entries, 2);
@@ -1049,11 +1058,11 @@ fn retention_accepts_entries_signed_by_other_trusted_keys() -> Result<(), Logato
     let bundle = cold.list_bundles(LOG)?[0].clone();
     assert_eq!(bundle.signer_key_id, logger.verifying_key().key_id());
     let auth_vk = logger.verifying_key();
-    bundle.verify_with(|kid| {
+    bundle.verify_with(|role, kid| {
         if kid == auth_vk.key_id() {
             Some(auth_vk)
         } else {
-            resolve(kid)
+            resolve(role, kid)
         }
     })?;
     // A later run verifies the mixed-signer bundle again instead of rejecting it.
@@ -1169,7 +1178,7 @@ fn unverifiable_cold_bundles_are_reported_and_a_missing_bundle_is_detected()
     }
     let signer = seeded_signer(4);
     let vk = signer.verifying_key();
-    let resolve = move |kid| (kid == vk.key_id()).then_some(vk);
+    let resolve = move |_, kid| (kid == vk.key_id()).then_some(vk);
     let chain = plain_chain(&signer, &[DAY_MS, 2 * DAY_MS, 3 * DAY_MS, 4 * DAY_MS])?;
 
     let suffix = u64::from_be_bytes(
@@ -1243,7 +1252,9 @@ fn resume_verifies_stored_head_and_anchor_detects_truncation() -> Result<(), Log
     let signer = seeded_signer(5);
     let chain = plain_chain(&signer, &[10, 20, 30])?;
     let builder = || -> Result<_, LogatoError> {
-        Ok(builder(LOG, seeded_signer(5)).allow_plaintext_opt_in())
+        Ok(builder(LOG, seeded_signer(5))
+            .allow_plaintext_opt_in()
+            .write_to(MemoryAuditSink::new()))
     };
     let store_with = |entries: &[SignedAuditEntry]| -> Result<MemoryAuditSink, LogatoError> {
         let store = MemoryAuditSink::new();
@@ -1609,7 +1620,7 @@ fn trace_query_skips_unreadable_entries_caps_the_scan_and_searches_cold_bundles(
         .with_retention(daily_policy(365))
         .build()?;
     let vk = logger.verifying_key();
-    let resolve = move |kid| (kid == vk.key_id()).then_some(vk);
+    let resolve = move |_, kid| (kid == vk.key_id()).then_some(vk);
 
     at(DAY_MS);
     let trace = logger.start_trace("sync.pass")?;
@@ -1886,7 +1897,7 @@ fn logged_timestamps_never_go_backwards_after_a_clock_reset() -> Result<(), Loga
 
     let vk = logger.verifying_key();
     let entries = hot.list_entries(LOG)?;
-    let tip = verify_audit_chain(&entries, None, &[], |kid| {
+    let tip = verify_audit_chain(&entries, None, &[], |_, kid| {
         (kid == vk.key_id()).then_some(vk)
     })?;
     assert_eq!(tip.tip_seq, 4);
@@ -1998,7 +2009,7 @@ fn a_quiet_console_leaves_the_stored_log_whole() -> Result<(), LogatoError> {
     assert_eq!(shown.len(), 2);
     assert!(shown[0].contains("shown.warning") && shown[1].contains("shown.critical"));
     let key = logger.verifying_key();
-    let tip = verify_audit_chain(&hot.list_entries(LOG)?, None, &[], |id| {
+    let tip = verify_audit_chain(&hot.list_entries(LOG)?, None, &[], |_, id| {
         (id == key.key_id()).then_some(key)
     })?;
     assert_eq!(tip.tip_seq, 3);
@@ -2009,7 +2020,7 @@ fn a_quiet_console_leaves_the_stored_log_whole() -> Result<(), LogatoError> {
 fn an_archive_ahead_of_a_restored_database_is_reported() -> Result<(), LogatoError> {
     let signer = seeded_signer(5);
     let vk = signer.verifying_key();
-    let resolve = move |kid| (kid == vk.key_id()).then_some(vk);
+    let resolve = move |_, kid| (kid == vk.key_id()).then_some(vk);
     let chain = plain_chain(&signer, &[DAY_MS, 2 * DAY_MS, 3 * DAY_MS, 4 * DAY_MS])?;
     let (full, cold) = (MemoryAuditSink::new(), MemoryColdBundleStore::new());
     for e in &chain {
@@ -2134,18 +2145,34 @@ fn closing_reports_every_accepted_entry_that_was_not_stored() -> Result<(), Loga
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_background_writer_reports_its_first_error() -> Result<(), LogatoError> {
-    struct Failing;
+    /// Handles nothing until the queue is full, then refuses entry 2.
+    struct Failing(Arc<std::sync::Barrier>, Arc<MemoryAuditSink>);
     impl AuditSink for Failing {
         fn write_entry(&self, entry: &SignedAuditEntry) -> Result<(), LogatoError> {
-            Err(LogatoError::Storage(entry.seq.to_string()))
+            match entry.seq {
+                1 => _ = self.0.wait(),
+                2 => return Err(LogatoError::Storage("2".to_owned())),
+                _ => {}
+            }
+            self.1.write_entry(entry)
         }
     }
-    let sink = AsyncAuditSink::new(Arc::new(Failing), 4, BackpressurePolicy::Block);
+    let (full, stored) = (
+        Arc::new(std::sync::Barrier::new(2)),
+        Arc::new(MemoryAuditSink::new()),
+    );
+    let inner = Failing(full.clone(), stored.clone());
+    let sink = AsyncAuditSink::new(inner, 4, BackpressurePolicy::Block);
     for e in plain_chain(&seeded_signer(8), &[1, 2, 3])? {
         sink.write_entry(&e)?;
     }
-    assert!(matches!(sink.flush(), Err(LogatoError::Storage(e)) if e == "1"));
-    sink.close_and_flush()
+    full.wait();
+    for reported in [sink.flush(), sink.flush(), sink.close_and_flush()] {
+        assert!(matches!(reported, Err(LogatoError::Storage(e)) if e == "2"));
+    }
+    // Entry 3 was waiting already. Storing it would have left a gap.
+    assert_eq!(stored.list_entries(LOG)?.len(), 1);
+    Ok(())
 }
 
 #[cfg(feature = "sqlite")]
@@ -2170,5 +2197,365 @@ fn sqlite_refuses_numbers_it_cannot_order() -> Result<(), LogatoError> {
     let above = sink.list_entries_range(LOG, largest + 1, u64::MAX, false, 5)?;
     assert_eq!(above.len(), 0);
     assert_eq!(sink.delete_entries_up_to(LOG, u64::MAX)?, 2);
+    Ok(())
+}
+
+#[test]
+fn a_sink_acknowledges_delivery_the_same_way_with_or_without_an_arc() -> Result<(), LogatoError> {
+    struct Plain;
+    impl AuditSink for Plain {
+        fn write_entry(&self, _: &SignedAuditEntry) -> Result<(), LogatoError> {
+            Ok(())
+        }
+    }
+    struct Durable;
+    impl AuditSink for Durable {
+        fn acknowledges_delivery(&self) -> bool {
+            true
+        }
+        fn write_entry(&self, _: &SignedAuditEntry) -> Result<(), LogatoError> {
+            Ok(())
+        }
+    }
+    let new = || -> Result<_, LogatoError> {
+        Ok(builder(LOG, SigningKey::generate()?).encrypted_with(EncryptionKey::generate()?))
+    };
+    let shared: Arc<dyn AuditSink> = Arc::new(Durable);
+    assert!(new()?.write_to(Durable).build()?.supports_delivery(LOG));
+    assert!(new()?.write_to(shared).build()?.supports_delivery(LOG));
+    assert!(!new()?.write_to(Plain).build()?.supports_delivery(LOG));
+    assert!(
+        !new()?
+            .write_to(Arc::new(Plain))
+            .build()?
+            .supports_delivery(LOG)
+    );
+    let queued = new()?.write_to_async(Durable, 4, BackpressurePolicy::Block);
+    assert!(!queued.build()?.supports_delivery(LOG));
+    Ok(())
+}
+
+/// Refuses the entries with these numbers and keeps the rest.
+struct Refuses(&'static [u64], MemoryAuditSink);
+
+impl AuditSink for Refuses {
+    fn acknowledges_delivery(&self) -> bool {
+        true
+    }
+    fn write_entry(&self, entry: &SignedAuditEntry) -> Result<(), LogatoError> {
+        if self.0.contains(&entry.seq) {
+            return Err(LogatoError::Storage("busy".to_owned()));
+        }
+        self.1.write_entry(entry)
+    }
+}
+
+#[test]
+fn someone_who_signs_entries_cannot_sign_away_what_others_did() -> Result<(), LogatoError> {
+    use logato::{AuditCheckpoint, PrunedRangeSummary, SignerRole};
+    let (authority, actor) = (seeded_signer(1), seeded_signer(2));
+    let entries = plain_chain(&authority, &[1, 2, 3, 4])?;
+    let (own, theirs) = (authority.verifying_key(), actor.verifying_key());
+    let resolve = |role, id| match role {
+        SignerRole::Authority => (id == own.key_id()).then_some(own),
+        SignerRole::Entry => [own, theirs].into_iter().find(|vk| vk.key_id() == id),
+    };
+    let checkpoint = |by| AuditCheckpoint::sign(LOG, 3, entries[2].entry_hash, 9, None, by);
+    let removed = |by: &SigningKey| {
+        let bundle = AuditBundle::seal_window(entries[1..3].to_vec(), &authority)?;
+        let accept = |_, id| (id == own.key_id()).then_some(own);
+        PrunedRangeSummary::from_bundle_with(&bundle, 9, by, accept)
+    };
+    let around = [entries[0].clone(), entries[3].clone()];
+    for (signer, allowed) in [(&authority, true), (&actor, false)] {
+        let tail = verify_audit_chain(&entries[3..], Some(&checkpoint(signer)?), &[], resolve);
+        assert_eq!(tail.is_ok(), allowed);
+        let gap = verify_audit_chain(&around, None, &[removed(signer)?], resolve);
+        assert_eq!(gap.is_ok(), allowed);
+
+        let store = MemoryAuditSink::new();
+        store.write_entry(&entries[3])?;
+        store.save_checkpoint(&checkpoint(signer)?)?;
+        let resumed = builder(LOG, authority.clone())
+            .with_trusted_signer(theirs)
+            .resume_from(&store);
+        assert_eq!(resumed.is_ok(), allowed);
+    }
+    // The same holds for compaction, for archives and when the database has no entries.
+    for (signer, allowed) in [(&authority, true), (&actor, false)] {
+        let (hot, cold) = (MemoryAuditSink::new(), MemoryColdBundleStore::new());
+        cold.put_bundle(&AuditBundle::seal_window(entries.clone(), signer)?)?;
+        let found = logato::load_verified_bundles(&cold, LOG, resolve)?;
+        assert_eq!(found.bundles.len(), usize::from(allowed));
+        hot.save_checkpoint(&checkpoint(signer)?)?;
+        let policy = daily_policy(365);
+        let run =
+            logato::execute_retention_with_keys(policy, LOG, &hot, &cold, &authority, resolve, 9);
+        assert_eq!(run.is_ok(), allowed);
+    }
+    // A key that the authority used before keeps both roles.
+    let store = MemoryAuditSink::new();
+    store.write_entry(&entries[3])?;
+    store.save_checkpoint(&checkpoint(&authority)?)?;
+    let rotated = || builder(LOG, seeded_signer(3));
+    assert!(
+        rotated()
+            .with_previous_authority(own)
+            .resume_from(&store)
+            .is_ok()
+    );
+    assert!(
+        rotated()
+            .with_trusted_signer(own)
+            .resume_from(&store)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn a_display_cannot_leave_a_gap_in_the_store() -> Result<(), LogatoError> {
+    let shown = Arc::new(Mutex::new(0));
+    let count = shown.clone();
+    let console = ConsoleAuditSink::with_writer(move |_| *count.lock().unwrap() += 1);
+    let store = Arc::new(Refuses(&[], MemoryAuditSink::new()));
+    let failing = Arc::new(Refuses(&[2], MemoryAuditSink::new()));
+    let signer = seeded_signer(1);
+    let own = signer.verifying_key();
+    let resolve = |_, id| (id == own.key_id()).then_some(own);
+
+    // The only store refuses entry 2 until it has recovered, so the console never sees that one.
+    let logger = builder(LOG, signer.clone())
+        .allow_plaintext_opt_in()
+        .write_to(console)
+        .write_to(failing.clone())
+        .build()?;
+    logger.info("one")?;
+    assert!(matches!(logger.info("two"), Err(LogatoError::Storage(_))));
+    assert_eq!(*shown.lock().unwrap(), 1);
+    let stored = failing.1.list_entries(LOG)?;
+    assert_eq!(verify_audit_chain(&stored, None, &[], resolve)?.tip_seq, 1);
+    assert_eq!(logger.head_anchor()?.seq, 1);
+
+    // With a second store the entry was kept, so the caller hears which one missed it.
+    let logger = builder(LOG, signer)
+        .allow_plaintext_opt_in()
+        .write_to(Arc::new(Refuses(&[2], MemoryAuditSink::new())))
+        .write_to(store.clone())
+        .build()?;
+    logger.info("one")?;
+    let missed = logger.info("two");
+    assert!(
+        matches!(missed, Err(LogatoError::PartialWrite { failed_sink_indices, .. }) if failed_sink_indices == [0])
+    );
+    assert_eq!(store.1.list_entries(LOG)?.len(), 2);
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_background_writer_stops_at_its_first_failure() -> Result<(), LogatoError> {
+    let store = Arc::new(Refuses(&[2], MemoryAuditSink::new()));
+    let signer = seeded_signer(1);
+    // Added by hand, which `flush` has to notice too.
+    let queue = AsyncAuditSink::new(store.clone(), usize::MAX, BackpressurePolicy::Block);
+    let logger = builder(LOG, signer.clone())
+        .allow_plaintext_opt_in()
+        .write_to(queue)
+        .build()?;
+    logger.info("one")?;
+    logger.flush()?;
+    logger.info("two")?;
+    assert!(logger.flush().is_err());
+    assert!(logger.info("three").is_err());
+    assert!(logger.close_and_flush().is_err());
+    // What was stored is a whole log that can be continued.
+    assert_eq!(store.1.list_entries(LOG)?.len(), 1);
+    let resumed = builder(LOG, signer)
+        .allow_plaintext_opt_in()
+        .write_to(MemoryAuditSink::new())
+        .resume_from(&store.1)?
+        .build()?;
+    assert_eq!(resumed.head_anchor()?.seq, 1);
+    Ok(())
+}
+
+#[test]
+fn compaction_refuses_the_rows_of_another_log() -> Result<(), LogatoError> {
+    struct Swapped(MemoryAuditSink);
+    impl AuditSink for Swapped {
+        fn write_entry(&self, entry: &SignedAuditEntry) -> Result<(), LogatoError> {
+            self.0.write_entry(entry)
+        }
+    }
+    impl HotAuditStore for Swapped {
+        fn latest_tip(&self, _: LogId) -> Result<(u64, [u8; 32]), LogatoError> {
+            self.0.latest_tip(LOG)
+        }
+        fn list_entries(&self, _: LogId) -> Result<Vec<SignedAuditEntry>, LogatoError> {
+            self.0.list_entries(LOG)
+        }
+        fn delete_entries_up_to(&self, _: LogId, seq: u64) -> Result<usize, LogatoError> {
+            self.0.delete_entries_up_to(LOG, seq)
+        }
+        fn save_checkpoint(&self, cp: &logato::AuditCheckpoint) -> Result<(), LogatoError> {
+            self.0.save_checkpoint(cp)
+        }
+        fn latest_checkpoint(
+            &self,
+            _: LogId,
+        ) -> Result<Option<logato::AuditCheckpoint>, LogatoError> {
+            self.0.latest_checkpoint(LOG)
+        }
+        fn save_pruned_summary(&self, s: &logato::PrunedRangeSummary) -> Result<(), LogatoError> {
+            self.0.save_pruned_summary(s)
+        }
+        fn list_pruned_summaries(
+            &self,
+            _: LogId,
+        ) -> Result<Vec<logato::PrunedRangeSummary>, LogatoError> {
+            self.0.list_pruned_summaries(LOG)
+        }
+    }
+    let (signer, store) = (seeded_signer(1), Swapped(MemoryAuditSink::new()));
+    for entry in plain_chain(&signer, &[1, 2])? {
+        store.write_entry(&entry)?;
+    }
+    let cold = MemoryColdBundleStore::new();
+    let run =
+        |log| logato::execute_retention(daily_policy(365), log, &store, &cold, &signer, 9 * DAY_MS);
+    assert!(run(LogId::from_bytes([2; 32])).is_err());
+    assert_eq!(store.0.list_entries(LOG)?.len(), 2);
+    assert_eq!(run(LOG)?.bundled_entries, 2);
+    Ok(())
+}
+
+#[test]
+fn a_new_archive_is_never_deleted_in_the_same_run() -> Result<(), LogatoError> {
+    let (signer, hot) = (seeded_signer(1), MemoryAuditSink::new());
+    for entry in plain_chain(&signer, &[1, 2])? {
+        hot.write_entry(&entry)?;
+    }
+    let cold = MemoryColdBundleStore::new();
+    let run =
+        |policy, day| logato::execute_retention(policy, LOG, &hot, &cold, &signer, day * DAY_MS);
+    // The clock is years ahead.
+    let first = run(daily_policy(365), 3_000)?;
+    assert_eq!((first.created_bundles, first.expired_bundles), (1, 0));
+    assert_eq!(cold.list_bundles(LOG)?.len(), 1);
+    assert_eq!(run(daily_policy(365), 3_000)?.expired_bundles, 1);
+    // Deleting before archiving makes no sense.
+    assert!(matches!(
+        run(daily_policy(0), 1),
+        Err(LogatoError::Config(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn an_archive_from_an_interrupted_run_is_removed_once_it_is_covered() -> Result<(), LogatoError> {
+    let (signer, hot) = (seeded_signer(1), MemoryAuditSink::new());
+    let entries = plain_chain(&signer, &[DAY_MS, DAY_MS + 1, 9 * DAY_MS, 9 * DAY_MS + 1])?;
+    for entry in &entries {
+        hot.write_entry(entry)?;
+    }
+    let cold = MemoryColdBundleStore::new();
+    // The run stopped after it had written this and before it saved a checkpoint.
+    cold.put_bundle(&AuditBundle::seal_window(entries[..3].to_vec(), &signer)?)?;
+    for (day, archives) in [(5, 2), (20, 2), (21, 2)] {
+        let report =
+            logato::execute_retention(daily_policy(365), LOG, &hot, &cold, &signer, day * DAY_MS)?;
+        assert_eq!(report.cold_continuity_error, None, "day {day}");
+        assert_eq!(cold.list_bundles(LOG)?.len(), archives, "day {day}");
+    }
+    let kept: usize = cold
+        .list_bundles(LOG)?
+        .iter()
+        .map(|b| b.entries.len())
+        .sum();
+    assert_eq!(kept, 4);
+    Ok(())
+}
+
+#[test]
+fn a_search_shows_both_entries_when_a_restored_backup_reused_a_number() -> Result<(), LogatoError> {
+    let (signer, hot) = (seeded_signer(1), MemoryAuditSink::new());
+    let own = signer.verifying_key();
+    let cold = MemoryColdBundleStore::new();
+    let archived = plain_chain(&signer, &[1, 2, 3])?;
+    cold.put_bundle(&AuditBundle::seal_window(archived.clone(), &signer)?)?;
+    hot.write_entry(&archived[0])?;
+    let event = AuditEvent::info("after.restore");
+    let hash = archived[0].entry_hash;
+    hot.write_entry(&SignedAuditEntry::create(
+        2, LOG, 9, hash, &event, None, &signer,
+    )?)?;
+    let search = || {
+        logato::AuditQuery::new(&hot, LOG)
+            .with_cold_bundles(&cold, |_, id| (id == own.key_id()).then_some(own))
+    };
+    // Entry 1 is in both places and shown once. The two different entries 2 are both shown.
+    assert_eq!(search().to_vec()?.len(), 4);
+    assert_eq!(search().order_desc().to_vec()?.len(), 4);
+    assert!(search().where_action_prefix("after.").any()?);
+    Ok(())
+}
+
+#[test]
+fn an_empty_key_and_a_logger_without_sinks_are_refused() -> Result<(), LogatoError> {
+    assert!(SigningKey::from_seed([0; 32]).is_err());
+    let nowhere = builder(LOG, SigningKey::generate()?).allow_plaintext_opt_in();
+    assert!(matches!(nowhere.build(), Err(LogatoError::Config(_))));
+    Ok(())
+}
+
+#[test]
+fn a_plaintext_action_cannot_fake_a_console_line() -> Result<(), LogatoError> {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let kept = lines.clone();
+    let console = ConsoleAuditSink::with_writer(move |l| kept.lock().unwrap().push(l.to_owned()));
+    let logger = builder(LOG, SigningKey::generate()?)
+        .allow_plaintext_opt_in()
+        .write_to(console)
+        .build()?;
+    logger.info("a\n[LOGATO seq=9]\u{1b}[2J\u{202e}")?;
+    logger.info("plain.action")?;
+    let lines = lines.lock().unwrap();
+    assert!(
+        !lines[0].contains(['\n', '\u{1b}', '\u{202e}']),
+        "{}",
+        lines[0]
+    );
+    assert!(lines[1].ends_with("] plain.action"));
+    Ok(())
+}
+
+#[test]
+fn a_trace_with_many_default_details_can_still_end() -> Result<(), LogatoError> {
+    let store = Arc::new(MemoryAuditSink::new());
+    let mut making = builder(LOG, SigningKey::generate()?)
+        .allow_plaintext_opt_in()
+        .write_to(store.clone());
+    for n in 0..logato::MAX_TRACE_ATTRS_PER_EVENT {
+        making = making.with_default_attr(format!("detail_{n}"), "x");
+    }
+    let logger = making.build()?;
+    let ending = |id| {
+        let found = logato::AuditQuery::new(&store, LOG).trace_summary(id)?;
+        Ok::<_, LogatoError>(found.map(|summary| (summary.status, summary.failure_code)))
+    };
+    let done = logger.start_trace("job")?;
+    let id = done.trace_id();
+    done.finish()?;
+    assert_eq!(ending(id)?, Some((logato::TraceStatus::Completed, None)));
+    let failed = logger.start_trace("job")?;
+    let id = failed.trace_id();
+    failed.fail("no")?;
+    assert_eq!(ending(id)?, Some((logato::TraceStatus::Failed, None)));
+    // A code that is not allowed is left out, but the job still counts as failed.
+    let failed = logger.start_trace("job")?;
+    let id = failed.trace_id();
+    assert!(failed.fail_with_code("not found").is_err());
+    assert_eq!(ending(id)?, Some((logato::TraceStatus::Failed, None)));
     Ok(())
 }
