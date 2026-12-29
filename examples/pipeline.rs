@@ -46,7 +46,7 @@ fn main() -> Result<(), LogatoError> {
             .build()?;
 
     // 2. Log as the application, then as the administrator.
-    logger.log(&AuditEvent::warn("auth.login_failed").with_attr("attempts", "3"))?;
+    logger.log(&AuditEvent::warn("auth.login_failed").with_attr("attempts", 3))?;
     day.store(12, Ordering::Relaxed);
     logger.log_signed_by(
         &AuditEvent::critical("escrow.unwrapped")

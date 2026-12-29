@@ -241,7 +241,7 @@ fn prepare(client: &mut Client) -> Result<(), Failure> {
         let version = version.map(|row| row.try_get::<_, i32>(0)).transpose()?;
         if version != Some(SCHEMA_VERSION) {
             return Err(Failure::Refused(LogatoError::Storage(
-                "this database was made by a different version of logato-postgres".to_owned(),
+                "this database was made by a different version of logato".to_owned(),
             )));
         }
     } else {
