@@ -7,8 +7,6 @@ file.
 - **Tamper-evident.** Entries are signed and linked, so changes to the log can be found.
 - **Local.** No server and no async runtime.
 
-Score has not been independently audited.
-
 ## Install
 
 Score is not on crates.io. Add it from GitHub and pin a commit:
@@ -18,8 +16,7 @@ Score is not on crates.io. Add it from GitHub and pin a commit:
 score = { git = "https://github.com/sylcyn/score", rev = "<commit>" }
 ```
 
-It needs Rust 1.100.1 or later and a C compiler, which builds SQLite. It runs on Windows and Unix
-systems.
+It needs Rust 1.100.1 or later and a C compiler, which builds SQLite.
 
 ## Use
 
@@ -143,6 +140,26 @@ for record in log.query().since_seq(last_exported + 1).to_vec()? {
 An export is neither encrypted nor protected from changes. Each line has the `seq` and `hash` of its
 entry, so it can be checked against the log.
 
+### Read the log while you develop
+
+`with_plaintext_file` also writes each new entry to a file as readable JSON, so you can follow it live.
+The log itself stays encrypted:
+
+```rust
+let mut log = Score::open("data/audit.db", "my-app", keys)?;
+if cfg!(debug_assertions) {
+    log = log.with_plaintext_file("data/audit.dev.jsonl")?;
+}
+```
+
+**Anyone who can read this file can read everything in it.** Keep it out of production and version
+control, and delete it when you no longer need it.
+
+- It is a copy, not proof. `verify` never reads it and `compact` never shortens it.
+- A line that cannot be written is left out without an error, because the entry is already in the log.
+- Score makes a new file private to you. If the file already exists, check who can read it.
+- A settings file cannot turn it on. In the full logger, `ScoreLogger::builder` has it too.
+
 ### Read settings from a file
 
 Turn on the `serde` feature by adding `features = ["serde"]` to the dependency. `Settings` can then be
@@ -211,16 +228,6 @@ logger.info("worker.started")?;
 
 `cargo run --example pipeline` shows several of these together.
 
-## Limits
-
-- Anyone holding the keys can read the log and write a false one. If the application itself is taken
-  over, Score cannot protect new entries.
-- Anyone who can read the file can see each entry's time, severity, number and rough size, and can
-  confirm a guess at the log's name.
-- On Windows, SQLite's temporary files take the permissions of the folder. Score makes the folders it
-  creates private. If yours already exists, make sure only its owner can read it.
-- An event can hold up to 1 MiB.
-
 ## Proofs
 
 [Kani](https://github.com/model-checking/kani) checks the proofs in [`src/proofs.rs`](src/proofs.rs)
@@ -233,7 +240,7 @@ for every possible input up to the size each one names:
   removed range covers the gap.
 
 They take the cryptography as secure. Tests cover storage, archiving and attributes instead. To run
-the proofs on Linux or macOS with Kani 0.69 and 16 GB of memory:
+the proofs you need Kani 0.69 and 16 GB of memory:
 
 ```sh
 cargo kani --no-default-features -Z stubbing -j 4 --output-format terse

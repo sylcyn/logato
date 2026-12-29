@@ -14,7 +14,7 @@ use crate::domain::{
 };
 use crate::error::ScoreError;
 use crate::id::{DeviceId, LogId, UserId};
-use crate::logger::ScoreLogger;
+use crate::logger::{ScoreLogger, open_plaintext_file};
 use crate::query::AuditQuery;
 use crate::retention::{RetentionPolicy, RetentionReport};
 use crate::settings::{Settings, SettingsLimits};
@@ -76,6 +76,10 @@ impl Keys {
 /// Changing, reordering or removing an earlier entry makes [`Score::verify`] fail. Removing the
 /// newest entries leaves a valid shorter log, so also keep [`Score::anchor`] somewhere else and
 /// open the log with [`Score::open_at`].
+///
+/// Whoever holds the keys can read the log and add false entries. Whoever can read the file sees
+/// each entry's time, severity, number and rough size, but not what happened. Keep the database in a
+/// folder that only its owner can read. `Score` makes the folders it creates private.
 ///
 /// Open each log once at a time. Share one `Score` between threads.
 pub struct Score {
@@ -171,6 +175,34 @@ impl Score {
             .default_attributes
             .insert(key.into(), value.into());
         self
+    }
+
+    /// Also writes every entry recorded from now on to the file at `path` as readable JSON, one per
+    /// line. **Anyone who can read the file can read everything in it.** It is meant for
+    /// development:
+    ///
+    /// ```no_run
+    /// # use score::{Keys, Score};
+    /// # fn main() -> Result<(), score::ScoreError> {
+    /// # let keys = Keys::generate()?;
+    /// let mut log = Score::open("data/audit.db", "my-app", keys)?;
+    /// if cfg!(debug_assertions) {
+    ///     log = log.with_plaintext_file("data/audit.dev.jsonl")?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The log itself stays encrypted. The file is only a copy: [`Self::verify`] and
+    /// [`Self::query`] never read it and [`Self::compact`] never shortens it. A line that cannot
+    /// be written is left out without an error, because the entry is already in the log.
+    ///
+    /// A new file is private to the current user. An existing one is continued, and must already
+    /// be such a copy. On Windows it keeps its permissions.
+    pub fn with_plaintext_file(mut self, path: impl AsRef<Path>) -> Result<Self, ScoreError> {
+        let file = open_plaintext_file(path.as_ref())?;
+        self.logger.plaintext_files.push(file);
+        Ok(self)
     }
 
     /// Records `event` now. When this returns, the entry is in the database.

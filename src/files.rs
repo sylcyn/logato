@@ -3,14 +3,13 @@
 //! Unix uses modes `0600` and `0700`. Windows names the current user as owner and as the only one
 //! in a protected access list. Other systems are refused rather than given default permissions.
 
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Reserve a new owner-only file in an existing trusted directory.
 /// Never opens or replaces an existing path. The caller owns the open handle.
-#[cfg(any(feature = "sqlite", test))]
 pub fn create_owner_only_file(path: &Path) -> io::Result<std::fs::File> {
     #[cfg(windows)]
     {
@@ -39,7 +38,6 @@ pub fn create_owner_only_file(path: &Path) -> io::Result<std::fs::File> {
 /// On Windows, companion files that `SQLite` creates later (`-wal`, `-shm`, `-journal`) take the
 /// folder's permissions. A folder created here is private. One that already exists must be one that
 /// only its owner can read.
-#[cfg(any(feature = "sqlite", test))]
 pub fn ensure_owner_only_file(path: &Path) -> io::Result<()> {
     if path.exists() {
         return Ok(());
@@ -50,6 +48,39 @@ pub fn ensure_owner_only_file(path: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.exists() => Ok(()),
         created => created.map(drop),
     }
+}
+
+/// What every line of [`crate::AuditRecord::to_json`] starts with.
+const JSON_LINE_START: &[u8] = br#"{"@t":""#;
+
+/// Opens the readable log at `path` to add lines to its end, creating it for its owner only.
+///
+/// An existing file must already be such a log, so a wrong path cannot damage another file. Links
+/// are refused. Unix takes away everyone else's access to an existing file, Windows leaves its
+/// permissions as they are.
+pub fn open_plaintext_log(path: &Path) -> io::Result<std::fs::File> {
+    ensure_owner_only_file(path)?;
+    let refuse = |why| Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return refuse("not a regular file");
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open(path)?;
+    let mut start = Vec::new();
+    (&file)
+        .take(JSON_LINE_START.len() as u64)
+        .read_to_end(&mut start)?;
+    if !start.is_empty() && start != JSON_LINE_START {
+        return refuse("the file holds something other than a readable log");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
 }
 
 fn create_parents(path: &Path) -> io::Result<()> {
@@ -675,7 +706,6 @@ pub mod windows {
         Ok(OwnedHandle(handle_raw))
     }
 
-    #[cfg(any(feature = "sqlite", test))]
     pub(super) fn create_private(path: &Path) -> io::Result<std::fs::File> {
         use std::os::windows::io::FromRawHandle;
         let sd = OwnerOnlySecurityDescriptor::for_current_user()?;
@@ -784,6 +814,40 @@ mod tests {
         assert_eq!(std::fs::read(&path)?, b"two");
         std::fs::remove_file(path)?;
         std::fs::remove_dir(dir)
+    }
+
+    #[test]
+    fn a_readable_log_is_private_and_never_opens_another_file() -> io::Result<()> {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("score-readable-{}", std::process::id()));
+        let path = dir.join("new/log.jsonl");
+        for line in [&br#"{"@t":"1"}"#[..], br#"{"@t":"2"}"#] {
+            open_plaintext_log(&path)?.write_all(line)?;
+        }
+        assert_eq!(std::fs::read(&path)?, br#"{"@t":"1"}{"@t":"2"}"#);
+        #[cfg(windows)]
+        assert!(windows::read_file_dacl_sddl(&path)?.contains("D:P"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let open = std::fs::Permissions::from_mode(0o644);
+            std::fs::set_permissions(&path, open)?;
+            drop(open_plaintext_log(&path)?);
+            let mode = std::fs::metadata(&path)?.permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+
+            let link = dir.join("link");
+            std::os::unix::fs::symlink(&path, &link)?;
+            assert!(open_plaintext_log(&link).is_err());
+        }
+        let other = dir.join("notes.txt");
+        for content in [&b"notes"[..], b"{", br#"{"path":"audit.db"}"#] {
+            std::fs::write(&other, content)?;
+            assert!(open_plaintext_log(&other).is_err());
+            assert_eq!(std::fs::read(&other)?, content);
+        }
+        assert!(open_plaintext_log(&dir).is_err());
+        std::fs::remove_dir_all(dir)
     }
 
     #[test]

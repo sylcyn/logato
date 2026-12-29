@@ -721,3 +721,72 @@ fn default_details_reach_every_entry_and_never_replace_its_own() -> Result<(), S
     assert_eq!(log.verify()?.tip_seq, 8);
     Ok(())
 }
+
+#[test]
+fn a_plaintext_file_copies_what_the_log_holds() -> Result<(), Box<dyn std::error::Error>> {
+    let folder = Folder::new("plaintext");
+    let copy = folder.0.join("dev/audit.jsonl");
+    let saved = Keys::generate()?.to_bytes();
+    let hostile = "line\nbreak \"}{";
+    {
+        let log = Score::open(folder.db(), "app", Keys::from_bytes(&saved))?;
+        log.info("before.copy")?;
+        let log = log
+            .with_plaintext_file(&copy)?
+            .with_default_attr("version", "1.4.2");
+        log.record(&AuditEvent::warn(hostile).with_attr("password", hostile))?;
+        let job = log.start_trace("job")?;
+        job.info("job.step")?;
+        job.finish()?;
+    }
+    // A later run continues the same file.
+    let log = Score::open(folder.db(), "app", Keys::from_bytes(&saved))?;
+    let log = log.with_plaintext_file(&copy)?;
+    log.info("second.run")?;
+
+    let expected: Vec<_> = log
+        .query()
+        .since_seq(2)
+        .to_vec()?
+        .iter()
+        .map(AuditRecord::to_json)
+        .collect();
+    let copied = std::fs::read_to_string(&copy)?;
+    assert_eq!(copied.lines().collect::<Vec<_>>(), expected);
+    assert_eq!(expected.len(), 5);
+    assert!(copied.contains(r#""version":"1.4.2""#));
+
+    // The log itself stays encrypted.
+    assert_eq!(log.verify()?.tip_seq, 6);
+    for entry in std::fs::read_dir(&folder.0)? {
+        let path = entry?.path();
+        if path.is_file() {
+            let bytes = std::fs::read(&path)?;
+            assert!(!bytes.windows(10).any(|w| w == b"second.run"), "{path:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_plaintext_file_never_holds_an_entry_that_the_log_refused()
+-> Result<(), Box<dyn std::error::Error>> {
+    let folder = Folder::new("plaintext-refused");
+    let copy = folder.0.join("audit.jsonl");
+    let log = Score::open(folder.db(), "app", Keys::generate()?)?.with_plaintext_file(&copy)?;
+    sql(
+        &folder.db(),
+        "CREATE TRIGGER full BEFORE INSERT ON score_audit_entries
+         BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+    )?;
+    assert!(log.info("refused").is_err());
+    assert_eq!(std::fs::read(&copy)?, b"");
+    sql(&folder.db(), "DROP TRIGGER full")?;
+    log.info("accepted")?;
+    assert_eq!(log.verify()?.tip_seq, 1);
+    assert_eq!(std::fs::read_to_string(&copy)?.lines().count(), 1);
+
+    // The database can't be overwritten by naming it as the copy.
+    assert!(log.with_plaintext_file(folder.db()).is_err());
+    Ok(())
+}

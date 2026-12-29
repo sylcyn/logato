@@ -2,6 +2,8 @@
 //! to any number of pluggable [`AuditSink`]s.
 
 use std::collections::BTreeMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::Write;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -12,9 +14,17 @@ use crate::domain::{
 };
 use crate::error::ScoreError;
 use crate::id::{KeyId, LogId, TraceId};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::query::AuditRecord;
 use crate::retention::{RetentionPolicy, RetentionReport, execute_retention_with_keys};
 use crate::sinks::{AuditSink, ColdBundleStore, HotAuditStore};
 use crate::trace::{AuditTrace, AuditTraceBuilder, TraceContext, bound_trace_event};
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_plaintext_file(path: &std::path::Path) -> Result<std::fs::File, ScoreError> {
+    crate::files::open_plaintext_log(path)
+        .map_err(|e| ScoreError::Storage(format!("opening the plaintext file failed: {e}")))
+}
 
 /// Verified head of a stored chain plus the `(seq, hash)` its checkpoint covers.
 struct StoredHead {
@@ -140,6 +150,8 @@ pub struct ScoreLoggerBuilder {
     trusted_signers: Vec<VerifyingKey>,
     clock: Option<Clock>,
     default_attributes: BTreeMap<String, AttrValue>,
+    #[cfg(not(target_arch = "wasm32"))]
+    plaintext_files: Vec<std::fs::File>,
 }
 
 impl ScoreLoggerBuilder {
@@ -295,6 +307,27 @@ impl ScoreLoggerBuilder {
         self
     }
 
+    /// Also writes every entry to the file at `path` as readable JSON, even when the log is
+    /// encrypted. **Anyone who can read the file can read everything in it.** It is meant for
+    /// development.
+    ///
+    /// Each entry adds one line, as [`AuditRecord::to_json`] writes it. The file is a copy, not a
+    /// destination: it gets an entry only after a destination accepted it, and a line that cannot
+    /// be written is left out without an error. Nothing reads the file back, protects it from
+    /// changes or removes old lines.
+    ///
+    /// A new file is private to the current user. An existing one is continued, and must already
+    /// be such a copy. On Windows it keeps its permissions.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_plaintext_file(
+        mut self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<Self, ScoreError> {
+        self.plaintext_files
+            .push(open_plaintext_file(path.as_ref())?);
+        Ok(self)
+    }
+
     /// Reads the time from `clock`, in milliseconds since 1970, instead of the system clock.
     ///
     /// Use it for tests, or for an application with its own clock. It is required in a browser,
@@ -336,6 +369,8 @@ impl ScoreLoggerBuilder {
             compaction: Mutex::new(()),
             clock: self.clock,
             default_attributes: self.default_attributes,
+            #[cfg(not(target_arch = "wasm32"))]
+            plaintext_files: self.plaintext_files,
         })
     }
 }
@@ -358,6 +393,8 @@ pub struct ScoreLogger {
     /// The system clock is used when there is none.
     clock: Option<Clock>,
     pub(crate) default_attributes: BTreeMap<String, AttrValue>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) plaintext_files: Vec<std::fs::File>,
 }
 
 impl ScoreLogger {
@@ -388,6 +425,8 @@ impl ScoreLogger {
             trusted_signers: Vec::new(),
             clock: None,
             default_attributes: BTreeMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            plaintext_files: Vec::new(),
         }
     }
 
@@ -602,6 +641,8 @@ impl ScoreLogger {
         // so subsequent events never fork or collide on `entry.seq` after a partial fan-out error.
         if self.sinks.is_empty() || succeeded_sinks > 0 {
             *tip_guard = (entry.seq, entry.entry_hash, entry.timestamp_ms);
+            #[cfg(not(target_arch = "wasm32"))]
+            self.copy_as_plaintext(&entry, event);
         }
         drop(tip_guard);
         if let Some(err) = first_err {
@@ -618,6 +659,23 @@ impl ScoreLogger {
             return Err(err);
         }
         Ok(entry)
+    }
+
+    /// Runs under the tip lock, so lines keep the order of the entries.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn copy_as_plaintext(&self, entry: &SignedAuditEntry, event: &AuditEvent) {
+        if self.plaintext_files.is_empty() {
+            return;
+        }
+        let record = AuditRecord {
+            entry: entry.clone(),
+            event: Some(event.clone()),
+        };
+        let line = record.to_json() + "\n";
+        for mut file in &self.plaintext_files {
+            // The entry is already in the log. An error here would make callers record it again.
+            let _ = file.write_all(line.as_bytes());
+        }
     }
 
     /// Executes tiered retention (`Hot -> Cold Bundles -> Hard Expiry` + optional signed thinning)
@@ -674,5 +732,32 @@ impl ScoreLogger {
             },
             self.now()?,
         )
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::MemoryAuditSink;
+
+    #[test]
+    fn a_copy_that_cannot_be_written_never_fails_the_log() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let path = std::env::temp_dir().join(format!("score-copy-{}", std::process::id()));
+        std::fs::write(&path, b"")?;
+        let store = Arc::new(MemoryAuditSink::new());
+        let log = LogId::named("app");
+        let mut logger = ScoreLogger::builder(log, SigningKey::generate()?)
+            .encrypted_with(EncryptionKey::generate()?)
+            .write_to(store.clone())
+            .build()?;
+        // Opened for reading only, so every write to it fails.
+        logger.plaintext_files.push(std::fs::File::open(&path)?);
+        logger.info("one")?;
+        logger.info("two")?;
+        assert_eq!(store.latest_tip(log)?.0, 2);
+        assert_eq!(std::fs::read(&path)?, b"");
+        drop(logger);
+        Ok(std::fs::remove_file(path)?)
     }
 }
