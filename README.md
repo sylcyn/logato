@@ -1,18 +1,14 @@
-<p align="center">
+<h1 align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/logato-white.svg">
-    <img src=".github/logato-black.svg" alt="Logato logo" width="160">
+    <img src=".github/logato-black.svg" alt="" width="160">
   </picture>
-</p>
+  <br>
+  Logato
+</h1>
 
-# Logato
-
-Logato is an audit log for Rust applications. It records who did what and when, in one local SQLite
-file.
-
-- **Encrypted.** What happened, who did it and every detail are encrypted before they are stored.
-- **Tamper-evident.** Entries are signed and linked, so changes to the log can be found.
-- **Local.** No server and no async runtime.
+Logato is an encrypted, tamper-evident audit log for Rust applications. It records who did what and
+when, in one local SQLite file.
 
 ## Install
 
