@@ -12,6 +12,40 @@ use crate::error::LogatoError;
 use crate::id::LogId;
 
 /// Pluggable sink receiving every signed audit entry produced by [`crate::AuditLogger`].
+///
+/// ```
+/// use std::sync::{Arc, mpsc};
+///
+/// use logato::{
+///     AuditLogger, AuditSink, EncryptionKey, LogId, LogatoError, SignedAuditEntry, SigningKey,
+/// };
+///
+/// /// Passes entries to another part of the program, such as an uploader.
+/// struct Forward(mpsc::Sender<Vec<u8>>);
+///
+/// impl AuditSink for Forward {
+///     fn write_entry(&self, entry: &SignedAuditEntry) -> Result<(), LogatoError> {
+///         self.0
+///             .send(entry.to_canonical_bytes()?)
+///             .map_err(|e| LogatoError::Storage(e.to_string()))
+///     }
+/// }
+///
+/// # fn main() -> Result<(), LogatoError> {
+/// let (sender, receiver) = mpsc::channel();
+/// let logger = AuditLogger::builder(LogId::named("my-app"), SigningKey::generate()?)
+///     .encrypted_with(EncryptionKey::generate()?)
+///     .write_to(Arc::new(Forward(sender)))
+///     .build()?;
+/// logger.info("worker.started")?;
+///
+/// let received = receiver.try_iter().next().ok_or(LogatoError::InvalidEncoding)?;
+/// assert_eq!(SignedAuditEntry::from_canonical_bytes(&received)?.seq, 1);
+/// drop(receiver);
+/// assert!(logger.info("worker.stopped").is_err());
+/// # Ok(())
+/// # }
+/// ```
 pub trait AuditSink: Send + Sync {
     /// Opt in only when success acknowledges final acceptance, including
     /// persistence for durable stores. Background queues cannot opt in.

@@ -203,8 +203,8 @@ Pass `&log` to the code that needs it. When that is not practical, keep it in a 
 
 ## The full logger
 
-`AuditLogger` writes to several destinations, lets several people sign their own entries, and accepts
-your own storage and clock:
+`AuditLogger` writes to several sinks, lets several people sign their own entries, and accepts your own
+storage and clock:
 
 ```rust
 let logger = AuditLogger::builder(LogId::named("my-app"), SigningKey::generate()?)
@@ -217,9 +217,6 @@ let logger = AuditLogger::builder(LogId::named("my-app"), SigningKey::generate()
 logger.info("worker.started")?;
 ```
 
-- **Destinations.** Implement `AuditSink` to send entries elsewhere, or `HotAuditStore` to use your own
-  database. A store must keep every entry. If it leaves some out, `verify_audit_chain` reports them as
-  missing.
 - **Background writing.** With `write_to_async`, a call returns before the entry is stored. Call
   `close_and_flush` before the program ends and check its result.
 - **Clock.** `with_clock` replaces the system clock, for example in tests. It is required in a browser.
@@ -227,6 +224,40 @@ logger.info("worker.started")?;
   and keeps `AuditLogger`.
 
 `cargo run --example pipeline` shows several of these together.
+
+### Sinks
+
+A sink is a place that receives entries. These are built in:
+
+| Sink | Use |
+| --- | --- |
+| `SqliteAuditSink` | Keeps entries in an SQLite file. `Logato` uses it. |
+| `MemoryAuditSink` | Keeps entries until the program ends, for tests. |
+| `ConsoleAuditSink` | Prints one line per entry. Encrypted details stay hidden. |
+
+For a readable file, use [`with_plaintext_file`](#read-the-log-while-you-develop). It is a copy, not a
+sink.
+
+To make your own, implement `AuditSink`. This one passes entries to another part of the program, such
+as an uploader:
+
+```rust
+struct Forward(mpsc::Sender<Vec<u8>>);
+
+impl AuditSink for Forward {
+    fn write_entry(&self, entry: &SignedAuditEntry) -> Result<(), LogatoError> {
+        self.0
+            .send(entry.to_canonical_bytes()?)
+            .map_err(|e| LogatoError::Storage(e.to_string()))
+    }
+}
+```
+
+- Entries arrive signed, in order and, unless you turned it off, encrypted.
+- Return an error if an entry was not accepted, so that the caller finds out.
+- A sink that stores entries must keep every one. If it leaves some out, `verify_audit_chain` reports
+  them as missing.
+- To search or archive entries in your own database, implement `HotAuditStore` as well.
 
 ## Proofs
 
