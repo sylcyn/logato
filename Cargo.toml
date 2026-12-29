@@ -1,13 +1,18 @@
 [package]
 name = "logato"
-description = "An encrypted, tamper-evident audit log for Rust applications, stored in a local SQLite file or PostgreSQL."
+description = "An encrypted, tamper-evident audit log for Rust applications, with configurable sinks."
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.1"
 license = "Apache-2.0"
 repository = "https://github.com/sylcyn/logato"
 readme = "README.md"
-publish = false
+keywords = ["audit-log", "logging", "encryption", "sqlite", "postgres"]
+categories = ["security", "cryptography", "database"]
+include = ["/src", "/examples", "/tests", "/LICENSE", "/README.md"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = ["sqlite"]

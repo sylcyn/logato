@@ -1,22 +1,19 @@
 <h1 align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/logato-white.svg">
-    <img src=".github/logato-black.svg" alt="" width="160">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/sylcyn/logato/main/.github/logato-white.svg">
+    <img src="https://raw.githubusercontent.com/sylcyn/logato/main/.github/logato-black.svg" alt="" width="160">
   </picture>
   <br>
   Logato
 </h1>
 
 Logato is an encrypted, tamper-evident audit log for Rust applications. It records who did what and
-when, in one local SQLite file.
+when, and writes it to sinks that you configure: a local SQLite file, PostgreSQL or your own.
 
 ## Install
 
-Logato is not on crates.io. Add it from GitHub and pin a commit:
-
-```toml
-[dependencies]
-logato = { git = "https://github.com/sylcyn/logato", rev = "<commit>" }
+```sh
+cargo add logato
 ```
 
 It needs Rust 1.100.1 or later and a C compiler, which builds SQLite.
@@ -49,7 +46,7 @@ log.verify()?;
 - An attribute is text, a whole number or a `bool`.
 - Share one `Logato` between threads. Do not open the same log twice at once.
 
-Run a full example with `cargo run --example quickstart`.
+For a full example, clone this repository and run `cargo run --example quickstart`.
 
 ### Keep the keys
 
