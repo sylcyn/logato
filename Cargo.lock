@@ -369,7 +369,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "logato"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -553,9 +553,9 @@ dependencies = [
 
 [[package]]
 name = "prova"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a288636108d10dafd424890fa0b7eb0c13a4e5cb76bb6972a1c8d8b92a087b04"
+checksum = "04284ee23fa19e362485481b2b71a95d2dc29dcf7852e92c1299548452998d41"
 
 [[package]]
 name = "quote"

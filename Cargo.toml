@@ -1,9 +1,9 @@
 [package]
 name = "logato"
 description = "An encrypted, tamper-evident audit log for Rust applications, with configurable sinks."
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
-rust-version = "1.100.1"
+rust-version = "1.95"
 license = "Apache-2.0"
 repository = "https://github.com/sylcyn/logato"
 readme = "README.md"
