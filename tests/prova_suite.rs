@@ -4,10 +4,11 @@
 use std::sync::Arc;
 
 use logato::{
-    AttrValue, AuditBundle, AuditEvent, AuditLogger, AuditQuery, AuditRecord, AuditSeverity,
-    AuditSink, ChainAnchor, ColdBundleStore, EncryptionKey, HotAuditStore, LogId, LogatoError,
-    MemoryAuditSink, RetentionPolicy, SignedAuditEntry, SignerRole, SigningKey, UserId,
-    load_verified_bundles, verify_audit_chain, verify_bundle_continuity, verify_no_rollback,
+    AttrValue, AuditBundle, AuditCheckpoint, AuditEvent, AuditLogger, AuditQuery, AuditRecord,
+    AuditSeverity, AuditSink, ChainAnchor, ColdBundleStore, EncryptionKey, HotAuditStore, LogId,
+    LogatoError, MemoryAuditSink, PrunedRangeSummary, RetentionPolicy, SignedAuditEntry,
+    SignerRole, SigningKey, UserId, load_verified_bundles, verify_audit_chain,
+    verify_bundle_continuity, verify_no_rollback,
 };
 use prova::{
     Clock, Config, Faults, Fs, SimEnv, Stateful, Tape, check, check_enum, check_fault_points,
@@ -680,5 +681,275 @@ fn severities_codecs_and_clef_json_round_trip_cleanly() -> Result<(), String> {
     })
     .map_err(|e| e.to_string())?;
     assert_eq!(pass.cases_run, 250);
+    Ok(())
+}
+
+// --- 5. Interrupted compaction faults + signed range thinning stateful oracle ---
+
+/// Wraps `MemoryAuditSink` with named `prova::Faults` hooks on compaction commit paths.
+struct FaultyHotStore {
+    inner: Arc<MemoryAuditSink>,
+    env: SimEnv,
+}
+
+impl AuditSink for FaultyHotStore {
+    fn acknowledges_delivery(&self) -> bool {
+        true
+    }
+
+    fn write_entry(&self, entry: &SignedAuditEntry) -> Result<(), LogatoError> {
+        self.inner.write_entry(entry)
+    }
+}
+
+impl HotAuditStore for FaultyHotStore {
+    fn latest_tip(&self, log_id: LogId) -> Result<(u64, [u8; 32]), LogatoError> {
+        self.inner.latest_tip(log_id)
+    }
+
+    fn list_entries(&self, log_id: LogId) -> Result<Vec<SignedAuditEntry>, LogatoError> {
+        self.inner.list_entries(log_id)
+    }
+
+    fn delete_entries_up_to(&self, log_id: LogId, up_to_seq: u64) -> Result<usize, LogatoError> {
+        if self.env.should_fail("delete_hot_entries") {
+            return Err(LogatoError::Storage(
+                "injected crash before pruning hot rows".to_owned(),
+            ));
+        }
+        self.inner.delete_entries_up_to(log_id, up_to_seq)
+    }
+
+    fn save_checkpoint(&self, checkpoint: &AuditCheckpoint) -> Result<(), LogatoError> {
+        self.inner.save_checkpoint(checkpoint)
+    }
+
+    fn latest_checkpoint(&self, log_id: LogId) -> Result<Option<AuditCheckpoint>, LogatoError> {
+        self.inner.latest_checkpoint(log_id)
+    }
+
+    fn save_pruned_summary(&self, summary: &PrunedRangeSummary) -> Result<(), LogatoError> {
+        if self.env.should_fail("save_pruned_summary") {
+            return Err(LogatoError::Storage(
+                "injected crash while saving pruned summary".to_owned(),
+            ));
+        }
+        self.inner.save_pruned_summary(summary)
+    }
+
+    fn list_pruned_summaries(&self, log_id: LogId) -> Result<Vec<PrunedRangeSummary>, LogatoError> {
+        self.inner.list_pruned_summaries(log_id)
+    }
+
+    fn commit_checkpoint(&self, checkpoint: &AuditCheckpoint) -> Result<usize, LogatoError> {
+        if self.env.should_fail("commit_checkpoint") {
+            return Err(LogatoError::Storage(
+                "injected crash before committing checkpoint".to_owned(),
+            ));
+        }
+        if self.env.should_fail("split_checkpoint_prune") {
+            // Simulate a non-atomic crash after saving checkpoint but before deleting hot rows.
+            self.inner.save_checkpoint(checkpoint)?;
+            return Err(LogatoError::Storage(
+                "injected crash between checkpoint and hot prune".to_owned(),
+            ));
+        }
+        self.inner.commit_checkpoint(checkpoint)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CompactionAction {
+    Record,
+    AdvanceDays(u64),
+    CompactClean,
+    CompactFailBeforeCommit,
+    CompactCrashMidCommit,
+    CompactFailThinningSummary,
+}
+
+struct CompactionSut {
+    env: SimEnv,
+    hot: FaultyHotStore,
+    cold: SimFsColdStore,
+    logger: AuditLogger,
+}
+
+struct CompactionOracle {
+    signer: SigningKey,
+    enc_key: EncryptionKey,
+}
+
+impl CompactionOracle {
+    fn build(&self) -> Result<CompactionSut, String> {
+        let env = SimEnv::at(10 * DAY_MS, 1);
+        let clock_env = env.clone();
+        let inner = Arc::new(MemoryAuditSink::new());
+        let hot = FaultyHotStore {
+            inner: inner.clone(),
+            env: env.clone(),
+        };
+        let cold = SimFsColdStore::new(env.clone(), true);
+        let logger = AuditLogger::builder(LOG, self.signer.clone())
+            .with_clock(move || clock_env.now_ms())
+            .encrypted_with(self.enc_key.clone())
+            .write_to(inner)
+            .with_retention(
+                RetentionPolicy::builder()
+                    .min_hot_age_days(3)
+                    .bundle_window_days(2)
+                    .max_retention_days(40)
+                    .allow_signed_range_thinning(true)
+                    .build(),
+            )
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(CompactionSut {
+            env,
+            hot,
+            cold,
+            logger,
+        })
+    }
+
+    fn verify_clean_state(sut: &CompactionSut, expected_seq: u64) -> Result<(), String> {
+        let vk = sut.logger.verifying_key();
+        let resolve = |_role: SignerRole, kid| (kid == vk.key_id()).then_some(vk);
+        let hot_entries = sut.hot.list_entries(LOG).map_err(|e| e.to_string())?;
+        let cp = sut.hot.latest_checkpoint(LOG).map_err(|e| e.to_string())?;
+        let pruned = sut
+            .hot
+            .list_pruned_summaries(LOG)
+            .map_err(|e| e.to_string())?;
+        let tip = verify_audit_chain(&hot_entries, cp.as_ref(), &pruned, resolve)
+            .map_err(|e| e.to_string())?;
+        ensure!(
+            tip.tip_seq == expected_seq,
+            "tip {} != expected {expected_seq}",
+            tip.tip_seq
+        );
+        let loaded = load_verified_bundles(&sut.cold, LOG, resolve).map_err(|e| e.to_string())?;
+        ensure!(
+            loaded.rejected.is_empty() && loaded.unreadable == 0,
+            "damaged cold archive after recovery"
+        );
+        verify_bundle_continuity(&loaded.bundles, &pruned, cp.as_ref(), resolve)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+impl Stateful for CompactionOracle {
+    type Sut = Result<CompactionSut, String>;
+    type Reference = (u64, bool);
+    type Action = CompactionAction;
+
+    fn init(&self) -> (Result<CompactionSut, String>, (u64, bool)) {
+        (self.build(), (0, false))
+    }
+
+    fn draw_action(&self, _reference: &(u64, bool), tape: &mut Tape) -> Option<CompactionAction> {
+        match tape.draw_u64(5)? {
+            0 => Some(CompactionAction::Record),
+            1 => Some(CompactionAction::AdvanceDays(tape.draw_range(1, 10)?)),
+            2 => Some(CompactionAction::CompactClean),
+            3 => Some(CompactionAction::CompactFailBeforeCommit),
+            4 => Some(CompactionAction::CompactCrashMidCommit),
+            _ => Some(CompactionAction::CompactFailThinningSummary),
+        }
+    }
+
+    fn step(
+        &self,
+        sut: &mut Result<CompactionSut, String>,
+        reference: &mut (u64, bool),
+        action: &CompactionAction,
+    ) -> Result<(), String> {
+        let sut = sut.as_mut().map_err(|e| e.clone())?;
+        match *action {
+            CompactionAction::Record => {
+                let seq = reference.0 + 1;
+                let _ = sut
+                    .logger
+                    .log(&AuditEvent::info(format!("rec.{seq}")).with_attr("n", seq))
+                    .map_err(|e| e.to_string())?;
+                reference.0 = seq;
+            }
+            CompactionAction::AdvanceDays(days) => {
+                sut.env.advance_ms(days.saturating_mul(DAY_MS));
+            }
+            CompactionAction::CompactClean => {
+                sut.env.clear_faults();
+                let report = sut
+                    .logger
+                    .compact_and_prune(&sut.hot, &sut.cold)
+                    .map_err(|e| e.to_string())?;
+                ensure!(
+                    report.rejected_bundles.is_empty() && report.unreadable_bundles == 0,
+                    "clean compact saw damaged bundles"
+                );
+                ensure!(
+                    report.cold_continuity_error.is_none(),
+                    "continuity error after clean compact: {:?}",
+                    report.cold_continuity_error
+                );
+                reference.1 = false;
+                Self::verify_clean_state(sut, reference.0)?;
+            }
+            CompactionAction::CompactFailBeforeCommit => {
+                sut.env.clear_faults();
+                sut.env.fail_on_hit("commit_checkpoint", 0);
+                let _ = sut.logger.compact_and_prune(&sut.hot, &sut.cold);
+                sut.env.clear_faults();
+                reference.1 = true;
+            }
+            CompactionAction::CompactCrashMidCommit => {
+                sut.env.clear_faults();
+                sut.env.fail_on_hit("split_checkpoint_prune", 0);
+                let _ = sut.logger.compact_and_prune(&sut.hot, &sut.cold);
+                sut.env.clear_faults();
+                reference.1 = true;
+            }
+            CompactionAction::CompactFailThinningSummary => {
+                sut.env.clear_faults();
+                sut.env.fail_on_hit("save_pruned_summary", 0);
+                let _ = sut.logger.compact_and_prune(&sut.hot, &sut.cold);
+                sut.env.clear_faults();
+                reference.1 = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_invariant(
+        &self,
+        sut: &Result<CompactionSut, String>,
+        reference: &(u64, bool),
+    ) -> Result<(), String> {
+        let sut = sut.as_ref().map_err(Clone::clone)?;
+        let head = sut.logger.head_anchor().map_err(|e| e.to_string())?;
+        ensure!(
+            head.seq == reference.0,
+            "head seq {} != {}",
+            head.seq,
+            reference.0
+        );
+        // After a clean compaction (no unrecovered crash), both hot and cold must verify cleanly.
+        if !reference.1 {
+            Self::verify_clean_state(sut, reference.0)?;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn interrupted_compaction_and_signed_thinning_always_recover_cleanly() -> Result<(), String> {
+    let oracle = CompactionOracle {
+        signer: SigningKey::from_seed([0x99; 32]).map_err(|e| e.to_string())?,
+        enc_key: EncryptionKey::from_bytes([0xaa; 32]),
+    };
+    let pass = check_stateful(Config::default().cases(150).seed(4242), 28, &oracle)
+        .map_err(|e| e.to_string())?;
+    assert_eq!(pass.cases_run, 150);
     Ok(())
 }
