@@ -7,7 +7,7 @@ use logato::{
     AttrValue, AuditBundle, AuditCheckpoint, AuditEvent, AuditLogger, AuditQuery, AuditRecord,
     AuditSeverity, AuditSink, ChainAnchor, ColdBundleStore, EncryptionKey, HotAuditStore, LogId,
     LogatoError, MemoryAuditSink, PrunedRangeSummary, RetentionPolicy, SignedAuditEntry,
-    SignerRole, SigningKey, UserId, load_verified_bundles, verify_audit_chain,
+    SignerRole, SigningKey, UserId, VerifyingKey, load_verified_bundles, verify_audit_chain,
     verify_bundle_continuity, verify_no_rollback,
 };
 use prova::{
@@ -91,10 +91,11 @@ impl ColdBundleStore for SimFsColdStore {
         &self,
         log_id: LogId,
     ) -> Result<(Vec<AuditBundle>, usize), LogatoError> {
-        let paths = self
-            .env
-            .list_dir("archive")
-            .map_err(|e| LogatoError::Storage(e.to_string()))?;
+        let paths = match self.env.list_dir("archive") {
+            // Nothing was archived yet.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            listed => listed.map_err(|e| LogatoError::Storage(e.to_string()))?,
+        };
         let mut out = Vec::new();
         let mut unreadable = 0usize;
         for path in paths {
@@ -162,7 +163,10 @@ struct LogRef {
     expected_seq: u64,
     last_anchor: ChainAnchor,
     last_ts: u64,
-    actions_by_seq: Vec<(u64, AuditSeverity, String)>,
+    /// The latest time at which old archives were deleted.
+    compacted_at: u64,
+    /// The time and the contents of each entry, starting with number 1.
+    recorded: Vec<(u64, AuditEvent)>,
 }
 
 struct LogatoOracle {
@@ -197,20 +201,21 @@ impl LogatoOracle {
             .with_cold_bundles(&sut.cold, resolve)
             .to_vec()
             .map_err(|e| e.to_string())?;
-        for record in &found {
-            let ev = record
-                .event
-                .as_ref()
-                .ok_or_else(|| format!("entry {} was not decrypted", record.entry.seq))?;
-            let expected = reference
-                .actions_by_seq
-                .iter()
-                .find(|(seq, _, _)| *seq == record.entry.seq)
-                .ok_or_else(|| format!("unexpected seq {}", record.entry.seq))?;
+        // Only entries in archives past their age limit may be missing.
+        let missing = reference.recorded.len().saturating_sub(found.len());
+        let (gone, kept) = reference.recorded.split_at(missing);
+        let kept_since = reference.compacted_at.saturating_sub(90 * DAY_MS);
+        ensure!(
+            gone.iter().all(|(time, _)| *time < kept_since),
+            "{missing} entries are missing too early"
+        );
+        ensure!(found.len() == kept.len(), "an entry was found twice");
+        for (seq, (record, (time, event))) in (missing as u64 + 1..).zip(found.iter().zip(kept)) {
             ensure!(
-                ev.severity == expected.1 && ev.action == expected.2,
-                "record mismatch at seq {}",
-                record.entry.seq
+                record.entry.seq == seq
+                    && record.entry.timestamp_ms == *time
+                    && record.event.as_ref() == Some(event),
+                "entry {seq} differs from what was recorded"
             );
         }
         Ok(())
@@ -258,7 +263,8 @@ impl Stateful for LogatoOracle {
                 hash: [0; 32],
             },
             last_ts: 0,
-            actions_by_seq: Vec::new(),
+            compacted_at: 0,
+            recorded: Vec::new(),
         };
         Ok((self.build_sut()?, reference))
     }
@@ -338,9 +344,7 @@ impl Stateful for LogatoOracle {
                     seq: entry.seq,
                     hash: entry.entry_hash,
                 };
-                reference
-                    .actions_by_seq
-                    .push((entry.seq, *severity, action.clone()));
+                reference.recorded.push((entry.timestamp_ms, event));
             }
             LogAction::JumpClock { backward, days } => {
                 let delta = days.saturating_mul(DAY_MS);
@@ -351,6 +355,7 @@ impl Stateful for LogatoOracle {
                 }
             }
             LogAction::Compact => {
+                reference.compacted_at = reference.compacted_at.max(sut.env.now_ms());
                 let report = sut
                     .logger
                     .compact_and_prune(sut.hot.as_ref(), &sut.cold)
@@ -590,6 +595,27 @@ fn fault_point_sweep_verifies_multi_sink_fanout_and_store_first_ordering() -> Re
 
 // --- 4. Exhaustive severity check + choice-tape codec & CLEF JSON fuzzing ---
 
+/// One changed byte is refused, or it was never signed for.
+fn check_one_changed_byte(
+    entry: &SignedAuditEntry,
+    vk: &VerifyingKey,
+    tape: &mut Tape,
+) -> Result<(), String> {
+    let mut bytes = entry.to_canonical_bytes().map_err(|e| e.to_string())?;
+    let last = bytes.len() as u64 - 1;
+    let at = usize::try_from(tape.draw_u64(last).unwrap_or(0)).map_err(|e| e.to_string())?;
+    bytes[at] ^= u8::try_from(tape.draw_range(1, 255).unwrap_or(1)).unwrap_or(1);
+    if let Ok(changed) = SignedAuditEntry::from_canonical_bytes(&bytes) {
+        let again = changed.to_canonical_bytes().map_err(|e| e.to_string())?;
+        ensure!(again == bytes, "non-canonical entry accepted");
+        ensure!(
+            changed.verify(vk).is_err(),
+            "the change of byte {at} was not noticed"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn severities_codecs_and_clef_json_round_trip_cleanly() -> Result<(), String> {
     let pass = check(Config::default(), |kind: SeverityKind| {
@@ -659,6 +685,7 @@ fn severities_codecs_and_clef_json_round_trip_cleanly() -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         ensure!(reopened == event, "decrypted event differs from original");
 
+        check_one_changed_byte(&entry, &signer.verifying_key(), tape)?;
         let json = AuditRecord {
             entry,
             event: Some(reopened),
@@ -671,6 +698,18 @@ fn severities_codecs_and_clef_json_round_trip_cleanly() -> Result<(), String> {
         let parsed: serde_json::Value =
             serde_json::from_str(&json).map_err(|e| format!("invalid JSON: {e}: {json}"))?;
         ensure!(parsed.get("seq").and_then(serde_json::Value::as_u64) == Some(seq));
+        for (key, value) in &event.attributes {
+            let expected = match value {
+                AttrValue::Text(text) => serde_json::json!(text),
+                AttrValue::Integer(number) => serde_json::json!(i64::try_from(*number).ok()),
+                AttrValue::Bool(flag) => serde_json::json!(flag),
+                other => return Err(format!("unexpected value: {other:?}")),
+            };
+            ensure!(
+                parsed["attributes"][key] == expected,
+                "{key} differs: {json}"
+            );
+        }
         Ok(())
     })
     .map_err(|e| e.to_string())?;
