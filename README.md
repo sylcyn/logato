@@ -195,6 +195,7 @@ Whoever can edit the file can weaken the log, so:
 
 - `SettingsLimits`, set in code, says how far it may go. By default a file can leave out only `debug`
   events and must keep archives for at least 365 days.
+- It also decides where archives go. If that matters, set `settings.archive` in code.
 - Each opening records the settings in the log.
 - Pass the last anchor. Without it, a changed `path` or `name` quietly starts an empty log.
 - Keys never belong in the file, and it cannot turn encryption off.

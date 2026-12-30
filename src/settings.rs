@@ -29,9 +29,10 @@ pub struct Settings {
 /// [`Logato::compact`](crate::Logato::compact) with these when it suits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchiveSettings {
-    /// The folder that holds the archive files.
+    /// The folder that holds the archive files. No limit applies to it, so replace it in code if whoever
+    /// can edit the settings must not decide where the entries go.
     pub folder: PathBuf,
-    /// Entries stay in the database for this many days.
+    /// Entries stay in the database for this many days, at least 1.
     pub min_hot_age_days: u32,
     /// Archives are deleted after this many days.
     pub max_retention_days: u32,
@@ -92,6 +93,9 @@ impl Settings {
         if let Some(archive) = &self.archive {
             if archive.folder.as_os_str().is_empty() {
                 return refuse("the archive folder is empty".to_owned());
+            }
+            if archive.min_hot_age_days == 0 {
+                return refuse("min_hot_age_days must be at least 1".to_owned());
             }
             if archive.max_retention_days < archive.min_hot_age_days {
                 return refuse("max_retention_days is less than min_hot_age_days".to_owned());

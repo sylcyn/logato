@@ -453,6 +453,13 @@ fn settings_cannot_weaken_the_log_past_the_limits() -> Result<(), LogatoError> {
             }),
             ..good.clone()
         },
+        Settings {
+            archive: archive(730).map(|archive| ArchiveSettings {
+                min_hot_age_days: 0,
+                ..archive
+            }),
+            ..good.clone()
+        },
         Settings::new(folder.db(), ""),
         Settings::new("", "app"),
     ];
@@ -808,19 +815,106 @@ fn a_plaintext_file_never_holds_an_entry_that_the_log_refused()
     let folder = Folder::new("plaintext-refused");
     let copy = folder.0.join("audit.jsonl");
     let log = Logato::open(folder.db(), "app", Keys::generate()?)?.with_plaintext_file(&copy)?;
+    // Working out this index fails for the first entry, so it cannot be written.
     sql(
         &folder.db(),
-        "CREATE TRIGGER full BEFORE INSERT ON logato_audit_entries
-         BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+        "CREATE INDEX full ON logato_audit_entries (abs(seq - 2 - 9223372036854775807))",
     )?;
     assert!(log.info("refused").is_err());
     assert_eq!(std::fs::read(&copy)?, b"");
-    sql(&folder.db(), "DROP TRIGGER full")?;
+    sql(&folder.db(), "DROP INDEX full")?;
     log.info("accepted")?;
     assert_eq!(log.verify()?.tip_seq, 1);
     assert_eq!(std::fs::read_to_string(&copy)?.lines().count(), 1);
 
     // The database can't be overwritten by naming it as the copy.
     assert!(log.with_plaintext_file(folder.db()).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_moved_entry_cannot_hide_others_from_a_search() -> Result<(), LogatoError> {
+    let folder = Folder::new("moved-entry");
+    let log = Logato::open(folder.db(), "app", Keys::generate()?)?;
+    for _ in 0..300 {
+        log.info("x")?;
+    }
+    // A search reads 256 entries at a time and goes on after the number of the last one.
+    let mv = |from: u32, to: u32| {
+        let blob = format!("SELECT entry_blob FROM logato_audit_entries WHERE seq = {from}");
+        let change = format!("SET entry_blob = ({blob}) WHERE seq = {to}");
+        sql(
+            &folder.db(),
+            &format!("UPDATE logato_audit_entries {change}"),
+        )
+    };
+    for from in [1, 300] {
+        mv(from, 256)?;
+        let result = log.query().run();
+        assert!(matches!(
+            result,
+            Err(LogatoError::ChainIntegrityViolation(_))
+        ));
+        assert!(log.verify().is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_trigger_in_the_file_does_nothing() -> Result<(), LogatoError> {
+    let folder = Folder::new("trigger");
+    let keys = Keys::generate()?;
+    Logato::open(folder.db(), "app", keys.clone())?.info("one")?;
+    sql(
+        &folder.db(),
+        "CREATE TRIGGER gone AFTER INSERT ON logato_audit_entries
+         BEGIN DELETE FROM logato_audit_entries WHERE seq = NEW.seq; END",
+    )?;
+    let log = Logato::open(folder.db(), "app", keys)?;
+    log.info("two")?;
+    assert_eq!(log.query().count()?, 2);
+    assert_eq!(log.verify()?.tip_seq, 2);
+    Ok(())
+}
+
+#[test]
+fn saved_keys_that_are_half_empty_are_refused() -> Result<(), LogatoError> {
+    let saved = Keys::generate()?.to_bytes();
+    for half in [0..32, 32..64] {
+        let mut bytes = *saved;
+        bytes[half].fill(0);
+        assert!(Keys::from_bytes(&bytes).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn an_anchor_is_not_met_by_an_edited_entry() -> Result<(), Box<dyn std::error::Error>> {
+    let folder = Folder::new("edited-anchor");
+    let (real, fork, keys) = (folder.db(), folder.0.join("fork.db"), Keys::generate()?);
+    let record = |path: &Path, what: &str, times: usize| {
+        let log = Logato::open(path, "app", keys.clone())?;
+        (0..times).try_for_each(|_| log.info(what))?;
+        log.anchor()
+    };
+    record(&real, "same", 3)?;
+    std::fs::copy(&real, &fork)?;
+    let anchor = record(&real, "real", 2)?;
+    record(&fork, "fork", 5)?;
+    assert!(Logato::open_at(&fork, "app", keys.clone(), anchor).is_err());
+
+    // The fork's entry now shows the hash from the anchor, which is not its own.
+    let conn = rusqlite::Connection::open(&fork)?;
+    let at = "logato_audit_entries WHERE seq = 5";
+    let blob: Vec<u8> = conn.query_row(&format!("SELECT entry_blob FROM {at}"), [], |row| {
+        row.get(0)
+    })?;
+    let mut entry = logato::SignedAuditEntry::from_canonical_bytes(&blob)?;
+    entry.entry_hash = anchor.hash;
+    conn.execute(
+        "UPDATE logato_audit_entries SET entry_blob = ?1 WHERE seq = 5",
+        [entry.to_canonical_bytes()?],
+    )?;
+    assert!(Logato::open_at(&fork, "app", keys, anchor).is_err());
     Ok(())
 }

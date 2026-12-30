@@ -49,11 +49,14 @@ impl Keys {
         out
     }
 
-    /// Restores keys saved with [`Self::to_bytes`]. An empty record, all zeros, is an error.
+    /// Restores keys saved with [`Self::to_bytes`]. An empty key, all zeros, is an error.
     pub fn from_bytes(bytes: &[u8; 64]) -> Result<Self, LogatoError> {
         let (mut signing, mut encryption) = (Zeroizing::new([0u8; 32]), Zeroizing::new([0u8; 32]));
         signing.copy_from_slice(&bytes[..32]);
         encryption.copy_from_slice(&bytes[32..]);
+        if *encryption == [0; 32] {
+            return Err(LogatoError::Crypto("the encryption key is empty"));
+        }
         Ok(Self {
             signing: SigningKey::from_seed(*signing)?,
             encryption: EncryptionKey::from_bytes(*encryption),

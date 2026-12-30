@@ -35,6 +35,24 @@ struct StoredHead {
     tip_timestamp_ms: u64,
 }
 
+/// Checks one stored entry on its own, without its place in the chain.
+fn verify_stored(
+    entry: &SignedAuditEntry,
+    log_id: LogId,
+    resolve_vk: impl Fn(SignerRole, KeyId) -> Option<VerifyingKey>,
+) -> Result<(), LogatoError> {
+    if entry.log_id != log_id {
+        return Err(LogatoError::ChainIntegrityViolation(format!(
+            "stored entry {} belongs to another log",
+            entry.seq
+        )));
+    }
+    let vk = resolve_vk(SignerRole::Entry, entry.signer_key_id).ok_or_else(|| {
+        LogatoError::ChainIntegrityViolation(format!("unknown signer key for entry {}", entry.seq))
+    })?;
+    entry.verify(&vk)
+}
+
 /// Reads the head of `store` and verifies it before a logger continues the chain from it: the
 /// latest checkpoint's signature, the newest entry's hash and signature, and that entry's link
 /// to its predecessor (the previous entry, or the checkpoint when it is the first hot entry).
@@ -51,21 +69,7 @@ fn verified_stored_head<H: HotAuditStore>(
         cp.verify(&vk)?;
         checkpoint_tip = (cp.end_seq, cp.end_hash);
     }
-    let verify_entry = |entry: &SignedAuditEntry| {
-        if entry.log_id != log_id {
-            return Err(LogatoError::ChainIntegrityViolation(format!(
-                "stored entry {} belongs to another log",
-                entry.seq
-            )));
-        }
-        let vk = resolve_vk(SignerRole::Entry, entry.signer_key_id).ok_or_else(|| {
-            LogatoError::ChainIntegrityViolation(format!(
-                "unknown signer key for entry {}",
-                entry.seq
-            ))
-        })?;
-        entry.verify(&vk)
-    };
+    let verify_entry = |entry: &_| verify_stored(entry, log_id, &resolve_vk);
 
     let newest = store.list_entries_range(log_id, 0, u64::MAX, true, 2)?;
     let Some(last) = newest.first() else {
@@ -294,12 +298,14 @@ impl AuditLoggerBuilder {
         } else if expected.seq > head.checkpoint_tip.0 {
             let found =
                 store.list_entries_range(self.log_id, expected.seq, expected.seq, false, 1)?;
-            Some(found.first().map(|e| e.entry_hash).ok_or_else(|| {
+            let entry = found.first().ok_or_else(|| {
                 LogatoError::ChainIntegrityViolation(format!(
                     "anchored entry {} is missing from the stored chain",
                     expected.seq
                 ))
-            })?)
+            })?;
+            verify_stored(entry, self.log_id, |role, kid| self.resolve_key(role, kid))?;
+            Some(entry.entry_hash)
         } else {
             // Already compacted behind the signed checkpoint; nothing left to compare.
             None

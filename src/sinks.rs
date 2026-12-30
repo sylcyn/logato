@@ -655,7 +655,8 @@ pub mod sqlite {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
+    use rusqlite::config::DbConfig;
+    use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, TransactionBehavior, params};
 
     use crate::crypto::hash;
     use crate::id::KeyId;
@@ -735,6 +736,13 @@ CREATE TABLE logato_pruned_ranges (
                 done => return done.map_err(map_err),
             }
         }
+    }
+
+    /// Reads the columns `seq` and `entry_blob`.
+    fn entry(row: &Row<'_>) -> Result<SignedAuditEntry, LogatoError> {
+        let seq = row.get(0).map_err(map_err)?;
+        let blob: Vec<u8> = row.get(1).map_err(map_err)?;
+        SignedAuditEntry::from_row(seq, &blob)
     }
 
     fn prepare(conn: &mut Connection) -> Result<(), LogatoError> {
@@ -836,6 +844,9 @@ CREATE TABLE logato_pruned_ranges (
             })?;
             let mut conn = Connection::open(path).map_err(map_err)?;
             conn.busy_timeout(BUSY_TIMEOUT).map_err(map_err)?;
+            // The log has no triggers. One that was added to the file could delete what is written.
+            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)
+                .map_err(map_err)?;
             configure(&conn)?;
             prepare(&mut conn)?;
             Ok(Self {
@@ -930,19 +941,18 @@ CREATE TABLE logato_pruned_ranges (
     impl HotAuditStore for SqliteAuditSink {
         fn latest_tip(&self, log_id: LogId) -> Result<(u64, [u8; 32]), LogatoError> {
             let conn = self.lock()?;
-            let last_blob: Option<Vec<u8>> = conn
+            let last = conn
                 .query_row(
-                    "SELECT entry_blob FROM logato_audit_entries
+                    "SELECT seq, entry_blob FROM logato_audit_entries
                      WHERE log_id = ?1
                      ORDER BY seq DESC LIMIT 1",
                     params![log_id.as_bytes().as_slice()],
-                    |row| row.get(0),
+                    |row| Ok(entry(row)),
                 )
                 .optional()
                 .map_err(map_err)?;
             drop(conn);
-            if let Some(blob) = last_blob {
-                let entry = SignedAuditEntry::from_canonical_bytes(&blob)?;
+            if let Some(entry) = last.transpose()? {
                 return Ok((entry.seq, entry.entry_hash));
             }
             if let Some(cp) = self.latest_checkpoint(log_id)? {
@@ -955,7 +965,7 @@ CREATE TABLE logato_pruned_ranges (
             let conn = self.lock()?;
             let mut stmt = conn
                 .prepare(
-                    "SELECT entry_blob FROM logato_audit_entries
+                    "SELECT seq, entry_blob FROM logato_audit_entries
                      WHERE log_id = ?1
                      ORDER BY seq ASC",
                 )
@@ -965,8 +975,7 @@ CREATE TABLE logato_pruned_ranges (
                 .map_err(map_err)?;
             let mut out = Vec::new();
             while let Some(row) = rows.next().map_err(map_err)? {
-                let blob: Vec<u8> = row.get(0).map_err(map_err)?;
-                out.push(SignedAuditEntry::from_canonical_bytes(&blob)?);
+                out.push(entry(row)?);
             }
             Ok(out)
         }
@@ -1120,11 +1129,11 @@ CREATE TABLE logato_pruned_ranges (
             let conn = self.lock()?;
             let mut stmt = conn
                 .prepare(if descending {
-                    "SELECT entry_blob FROM logato_audit_entries
+                    "SELECT seq, entry_blob FROM logato_audit_entries
                      WHERE log_id = ?1 AND seq >= ?2 AND seq <= ?3
                      ORDER BY seq DESC LIMIT ?4"
                 } else {
-                    "SELECT entry_blob FROM logato_audit_entries
+                    "SELECT seq, entry_blob FROM logato_audit_entries
                      WHERE log_id = ?1 AND seq >= ?2 AND seq <= ?3
                      ORDER BY seq ASC LIMIT ?4"
                 })
@@ -1139,8 +1148,7 @@ CREATE TABLE logato_pruned_ranges (
                 .map_err(map_err)?;
             let mut out = Vec::new();
             while let Some(row) = rows.next().map_err(map_err)? {
-                let blob: Vec<u8> = row.get(0).map_err(map_err)?;
-                out.push(SignedAuditEntry::from_canonical_bytes(&blob)?);
+                out.push(entry(row)?);
             }
             Ok(out)
         }

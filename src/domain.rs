@@ -495,6 +495,20 @@ pub struct SignedAuditEntry {
 }
 
 impl SignedAuditEntry {
+    /// Reads an entry that a database keeps under the number `seq`. Searches go by that number, so an
+    /// entry with another one could hide others or keep a search going for ever.
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    pub(crate) fn from_row(seq: i64, blob: &[u8]) -> Result<Self, LogatoError> {
+        let entry = Self::from_canonical_bytes(blob)?;
+        if i64::try_from(entry.seq) != Ok(seq) {
+            return Err(LogatoError::ChainIntegrityViolation(format!(
+                "stored entry {seq} says that it is entry {}",
+                entry.seq
+            )));
+        }
+        Ok(entry)
+    }
+
     /// Builds, optionally encrypts, hashes, and signs a new [`SignedAuditEntry`].
     #[allow(clippy::too_many_arguments)]
     pub fn create(

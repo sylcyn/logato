@@ -292,7 +292,12 @@ fn bytes<const N: usize>(row: &Row, column: usize) -> Result<[u8; N], Failure> {
 
 fn entries(rows: &[Row]) -> Result<Vec<SignedAuditEntry>, Failure> {
     rows.iter()
-        .map(|row| Ok(SignedAuditEntry::from_canonical_bytes(row.try_get(0)?)?))
+        .map(|row| {
+            Ok(SignedAuditEntry::from_row(
+                row.try_get(0)?,
+                row.try_get(1)?,
+            )?)
+        })
         .collect()
 }
 
@@ -419,7 +424,7 @@ impl HotAuditStore for PostgresAuditSink {
         self.run(|client| {
             entries(&client.query_typed(
                 &format!(
-                    "SELECT entry_blob FROM logato_audit_entries
+                    "SELECT seq, entry_blob FROM logato_audit_entries
                      WHERE log_id = $1 AND seq BETWEEN $2 AND $3
                      ORDER BY seq {order} LIMIT $4"
                 ),
