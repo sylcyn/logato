@@ -246,11 +246,11 @@ impl LogatoOracle {
 }
 
 impl Stateful for LogatoOracle {
-    type Sut = Result<LogSut, String>;
+    type Sut = LogSut;
     type Reference = LogRef;
     type Action = LogAction;
 
-    fn init(&self) -> (Result<LogSut, String>, LogRef) {
+    fn init(&self) -> Result<(LogSut, LogRef), String> {
         let reference = LogRef {
             expected_seq: 0,
             last_anchor: ChainAnchor {
@@ -260,7 +260,7 @@ impl Stateful for LogatoOracle {
             last_ts: 0,
             actions_by_seq: Vec::new(),
         };
-        (self.build_sut(), reference)
+        Ok((self.build_sut()?, reference))
     }
 
     fn draw_action(&self, _reference: &LogRef, tape: &mut Tape) -> Option<LogAction> {
@@ -302,11 +302,10 @@ impl Stateful for LogatoOracle {
 
     fn step(
         &self,
-        sut: &mut Result<LogSut, String>,
+        sut: &mut LogSut,
         reference: &mut LogRef,
         action: &LogAction,
     ) -> Result<(), String> {
-        let sut = sut.as_mut().map_err(|e| e.clone())?;
         match action {
             LogAction::Record {
                 severity,
@@ -377,12 +376,7 @@ impl Stateful for LogatoOracle {
         Ok(())
     }
 
-    fn check_invariant(
-        &self,
-        sut: &Result<LogSut, String>,
-        reference: &LogRef,
-    ) -> Result<(), String> {
-        let sut = sut.as_ref().map_err(Clone::clone)?;
+    fn check_invariant(&self, sut: &LogSut, reference: &LogRef) -> Result<(), String> {
         let hot_entries = sut.hot.list_entries(LOG).map_err(|e| e.to_string())?;
         for pair in hot_entries.windows(2) {
             ensure!(
@@ -840,12 +834,12 @@ impl CompactionOracle {
 }
 
 impl Stateful for CompactionOracle {
-    type Sut = Result<CompactionSut, String>;
+    type Sut = CompactionSut;
     type Reference = (u64, bool);
     type Action = CompactionAction;
 
-    fn init(&self) -> (Result<CompactionSut, String>, (u64, bool)) {
-        (self.build(), (0, false))
+    fn init(&self) -> Result<(CompactionSut, (u64, bool)), String> {
+        Ok((self.build()?, (0, false)))
     }
 
     fn draw_action(&self, _reference: &(u64, bool), tape: &mut Tape) -> Option<CompactionAction> {
@@ -861,11 +855,10 @@ impl Stateful for CompactionOracle {
 
     fn step(
         &self,
-        sut: &mut Result<CompactionSut, String>,
+        sut: &mut CompactionSut,
         reference: &mut (u64, bool),
         action: &CompactionAction,
     ) -> Result<(), String> {
-        let sut = sut.as_mut().map_err(|e| e.clone())?;
         match *action {
             CompactionAction::Record => {
                 let seq = reference.0 + 1;
@@ -921,12 +914,7 @@ impl Stateful for CompactionOracle {
         Ok(())
     }
 
-    fn check_invariant(
-        &self,
-        sut: &Result<CompactionSut, String>,
-        reference: &(u64, bool),
-    ) -> Result<(), String> {
-        let sut = sut.as_ref().map_err(Clone::clone)?;
+    fn check_invariant(&self, sut: &CompactionSut, reference: &(u64, bool)) -> Result<(), String> {
         let head = sut.logger.head_anchor().map_err(|e| e.to_string())?;
         ensure!(
             head.seq == reference.0,

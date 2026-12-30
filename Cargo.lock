@@ -553,9 +553,9 @@ dependencies = [
 
 [[package]]
 name = "prova"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3374e32e67ce1e3fc2654ad37dab47b6f909eab72ca562ae3f3cddf6c4a1cb8f"
+checksum = "a288636108d10dafd424890fa0b7eb0c13a4e5cb76bb6972a1c8d8b92a087b04"
 
 [[package]]
 name = "quote"
