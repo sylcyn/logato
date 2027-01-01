@@ -21,29 +21,25 @@ fn main() -> Result<(), LogatoError> {
     let cold = MemoryColdBundleStore::new();
 
     // 1. Write to memory from a background thread, and to the console. The clock is set by hand to
-    // show several weeks. Leave out `with_clock` to use the system clock.
+    // show several weeks. Leave out `with_clock` to use the system clock. Compaction verifies every
+    // entry, including the administrator's, so their key must be trusted.
     let day = Arc::new(AtomicU64::new(10));
     let clock = Arc::clone(&day);
     let logger = AuditLogger::builder(LOG, authority_kp)
-            // Compaction verifies every entry, including the administrator's.
-            .with_trusted_signer(admin_kp.verifying_key())
-            .minimum_severity(AuditSeverity::Info)
-            .with_clock(move || clock.load(Ordering::Relaxed) * DAY_MS)
-            .encrypted_with(audit_key.clone())
-            .write_to_async(
-                hot.clone(),
-                64,
-                BackpressurePolicy::Block,
-            )
-            .write_to(ConsoleAuditSink::stdout())
-            .with_retention(
-                RetentionPolicy::builder()
-                    .min_hot_age_days(30)
-                    .bundle_window_days(7)
-                    .max_retention_days(365)
-                    .build(),
-            )
-            .build()?;
+        .with_trusted_signer(admin_kp.verifying_key())
+        .minimum_severity(AuditSeverity::Info)
+        .with_clock(move || clock.load(Ordering::Relaxed) * DAY_MS)
+        .encrypted_with(audit_key.clone())
+        .write_to_async(hot.clone(), 64, BackpressurePolicy::Block)
+        .write_to(ConsoleAuditSink::stdout())
+        .with_retention(
+            RetentionPolicy::builder()
+                .min_hot_age_days(30)
+                .bundle_window_days(7)
+                .max_retention_days(365)
+                .build(),
+        )
+        .build()?;
 
     // 2. Log as the application, then as the administrator.
     logger.log(&AuditEvent::warn("auth.login_failed").with_attr("attempts", 3))?;

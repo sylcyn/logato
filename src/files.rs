@@ -822,6 +822,15 @@ mod platform {
 mod tests {
     use super::*;
 
+    /// The user as Windows writes it in a descriptor, where the built-in administrator is `LA`.
+    #[cfg(windows)]
+    fn current_user() -> io::Result<String> {
+        let sid = windows::current_user_sid_string()?;
+        assert!(sid.starts_with("S-1-"));
+        let administrator = sid.starts_with("S-1-5-21-") && sid.ends_with("-500");
+        Ok(if administrator { "LA".into() } else { sid })
+    }
+
     #[test]
     fn long_destination_keeps_a_short_sibling_name() -> io::Result<()> {
         let dir = std::env::temp_dir().join(format!("logato-path-{}", std::process::id()));
@@ -891,8 +900,7 @@ mod tests {
 
         #[cfg(windows)]
         {
-            let sid = windows::current_user_sid_string()?;
-            assert!(sid.starts_with("S-1-"));
+            let sid = current_user()?;
             let sddl = windows::read_file_dacl_sddl(&path)?;
             assert_eq!(sddl, original_acl);
             assert!(
@@ -937,7 +945,7 @@ mod tests {
     #[test]
     fn owner_only_descriptor_names_current_user_as_owner() -> io::Result<()> {
         let sd = windows::OwnerOnlySecurityDescriptor::for_current_user()?;
-        let sid = windows::current_user_sid_string()?;
+        let sid = current_user()?;
         let sddl = sd.sddl_string()?;
         assert!(
             sddl.starts_with(&format!("O:{sid}")),
@@ -960,7 +968,7 @@ mod tests {
         // Created as SQLite creates its own files, without asking for any permissions.
         std::fs::write(inner.join("plain"), b"x")?;
         std::fs::create_dir(inner.join("folder"))?;
-        let sid = windows::current_user_sid_string()?;
+        let sid = current_user()?;
         for (path, protected) in [
             (root.clone(), true),
             (inner.clone(), true),
