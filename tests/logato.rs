@@ -861,19 +861,100 @@ fn a_moved_entry_cannot_hide_others_from_a_search() -> Result<(), LogatoError> {
 }
 
 #[test]
-fn a_trigger_in_the_file_does_nothing() -> Result<(), LogatoError> {
-    let folder = Folder::new("trigger");
-    let keys = Keys::generate()?;
-    Logato::open(folder.db(), "app", keys.clone())?.info("one")?;
-    sql(
-        &folder.db(),
+fn a_file_with_something_added_to_its_tables_is_refused() -> Result<(), LogatoError> {
+    let rebuilt = |columns: &str| {
+        format!(
+            "ALTER TABLE logato_audit_entries RENAME TO old;
+             CREATE TABLE logato_audit_entries ({columns}, PRIMARY KEY (log_id, seq));
+             INSERT INTO logato_audit_entries (log_id, seq, timestamp_ms, entry_blob)
+             SELECT * FROM old; DROP TABLE old;"
+        )
+    };
+    let harm = [
+        // Every new entry is deleted again.
         "CREATE TRIGGER gone AFTER INSERT ON logato_audit_entries
-         BEGIN DELETE FROM logato_audit_entries WHERE seq = NEW.seq; END",
-    )?;
-    let log = Logato::open(folder.db(), "app", keys)?;
-    log.info("two")?;
-    assert_eq!(log.query().count()?, 2);
-    assert_eq!(log.verify()?.tip_seq, 2);
+         BEGIN DELETE FROM logato_audit_entries WHERE seq = NEW.seq; END"
+            .to_owned(),
+        // An index that only searches use, and that lacks an entry without saying so.
+        "CREATE INDEX hides ON Logato_Audit_Entries (log_id, seq, entry_blob) WHERE seq <> 1;
+         PRAGMA writable_schema = ON;
+         UPDATE sqlite_schema SET sql = replace(sql, 'seq <> 1', 'seq NOT NULL')
+         WHERE name = 'hides';"
+            .to_owned(),
+        // Every new entry replaces the one before it.
+        rebuilt(
+            "log_id BLOB NOT NULL UNIQUE ON CONFLICT REPLACE, seq INTEGER NOT NULL,
+             timestamp_ms INTEGER NOT NULL, entry_blob BLOB NOT NULL",
+        ),
+        // Deleting something else deletes entries too.
+        rebuilt(
+            "log_id BLOB NOT NULL, seq INTEGER NOT NULL, timestamp_ms INTEGER NOT NULL,
+             entry_blob BLOB NOT NULL, other INTEGER REFERENCES mine(id) ON DELETE CASCADE",
+        ),
+        // Reading this never ends.
+        "ALTER TABLE logato_schema RENAME TO old;
+         CREATE VIEW logato_schema AS WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT 1 FROM n)
+         SELECT checksum FROM old, n WHERE i = 2;"
+            .to_owned(),
+    ];
+    for (n, harm) in harm.iter().enumerate() {
+        let folder = Folder::new(&format!("added-{n}"));
+        let keys = Keys::generate()?;
+        Logato::open(folder.db(), "app", keys.clone())?.info("one")?;
+        // Other tables in the same file are none of our business.
+        sql(
+            &folder.db(),
+            "CREATE TABLE mine (id INTEGER PRIMARY KEY); CREATE INDEX also_mine ON mine (id, id);",
+        )?;
+        Logato::open(folder.db(), "app", keys.clone())?.verify()?;
+        sql(&folder.db(), harm)?;
+        let shared =
+            rusqlite::Connection::open(folder.db()).map_err(|_| LogatoError::InvalidEncoding)?;
+        for result in [
+            Logato::open(folder.db(), "app", keys).map(drop),
+            SqliteAuditSink::from_shared(Arc::new(Mutex::new(shared))).map(drop),
+        ] {
+            assert!(
+                matches!(&result, Err(LogatoError::Storage(msg)) if msg.contains("something was added")),
+                "{harm}: {result:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_entry_of_another_log_does_not_show_up_in_a_search() -> Result<(), LogatoError> {
+    let (folder, keys) = (Folder::new("other-log"), Keys::generate()?);
+    for name in ["a", "b"] {
+        let log = Logato::open(folder.db(), name, keys.clone())?;
+        log.info(name)?;
+        log.info(name)?;
+        log.info(name)?;
+    }
+    let place = "logato_audit_entries WHERE seq = 1 AND log_id =";
+    rusqlite::Connection::open(folder.db())
+        .and_then(|conn| {
+            conn.execute(
+                &format!(
+                    "UPDATE logato_audit_entries SET entry_blob = (SELECT entry_blob FROM {place} ?1)
+                     WHERE seq = 1 AND log_id = ?2"
+                ),
+                ["a", "b"].map(|name| LogId::named(name).as_bytes().to_vec()),
+            )
+        })
+        .map_err(|e| LogatoError::Storage(e.to_string()))?;
+    assert_eq!(
+        Logato::open(folder.db(), "a", keys.clone())?
+            .query()
+            .count()?,
+        3
+    );
+    let found = Logato::open(folder.db(), "b", keys)?.query().count();
+    assert!(matches!(
+        found,
+        Err(LogatoError::ChainIntegrityViolation(_))
+    ));
     Ok(())
 }
 
@@ -915,6 +996,22 @@ fn an_anchor_is_not_met_by_an_edited_entry() -> Result<(), Box<dyn std::error::E
         "UPDATE logato_audit_entries SET entry_blob = ?1 WHERE seq = 5",
         [entry.to_canonical_bytes()?],
     )?;
-    assert!(Logato::open_at(&fork, "app", keys, anchor).is_err());
+    assert!(Logato::open_at(&fork, "app", keys.clone(), anchor).is_err());
+
+    // Now it is the genuine entry, but the fork's other entries do not follow from it.
+    let genuine: Vec<u8> = rusqlite::Connection::open(&real)?.query_row(
+        &format!("SELECT entry_blob FROM {at}"),
+        [],
+        |row| row.get(0),
+    )?;
+    conn.execute(
+        "UPDATE logato_audit_entries SET entry_blob = ?1 WHERE seq = 5",
+        [genuine],
+    )?;
+    assert!(Logato::open_at(&fork, "app", keys.clone(), anchor).is_err());
+
+    // More entries than are read at once.
+    record(&real, "later", 300)?;
+    Logato::open_at(&real, "app", keys, anchor)?;
     Ok(())
 }

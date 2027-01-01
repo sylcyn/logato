@@ -16,7 +16,7 @@ when, and writes it to sinks that you configure: a local SQLite file, PostgreSQL
 cargo add logato
 ```
 
-It needs Rust 1.100.1 or later and a C compiler, which builds SQLite.
+It needs Rust 1.95 or later and a C compiler, which builds SQLite.
 
 ## Use
 

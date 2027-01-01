@@ -495,11 +495,16 @@ pub struct SignedAuditEntry {
 }
 
 impl SignedAuditEntry {
-    /// Reads an entry that a database keeps under the number `seq`. Searches go by that number, so an
-    /// entry with another one could hide others or keep a search going for ever.
+    /// Reads an entry that a database keeps under the number `seq` of a log. Searches go by these, so an
+    /// entry with others could hide some, keep a search going for ever or show up in the wrong log.
     #[cfg(any(feature = "sqlite", feature = "postgres"))]
-    pub(crate) fn from_row(seq: i64, blob: &[u8]) -> Result<Self, LogatoError> {
+    pub(crate) fn from_row(log_id: LogId, seq: i64, blob: &[u8]) -> Result<Self, LogatoError> {
         let entry = Self::from_canonical_bytes(blob)?;
+        if entry.log_id != log_id {
+            return Err(LogatoError::ChainIntegrityViolation(format!(
+                "stored entry {seq} belongs to another log"
+            )));
+        }
         if i64::try_from(entry.seq) != Ok(seq) {
             return Err(LogatoError::ChainIntegrityViolation(format!(
                 "stored entry {seq} says that it is entry {}",

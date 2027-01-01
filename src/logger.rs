@@ -273,7 +273,8 @@ impl AuditLoggerBuilder {
     /// Fails with [`LogatoError::RollbackDetected`] when the stored head is behind the anchor, and
     /// with [`LogatoError::ChainIntegrityViolation`] when the entry at the anchored sequence
     /// number has a different hash or is missing. A stored head ahead of the anchor is accepted
-    /// when the anchored entry is still part of the chain.
+    /// when every entry since the anchor links to the one before it, so opening takes longer the older
+    /// the anchor is.
     ///
     /// The anchor only protects against truncation if the application stores it somewhere an
     /// attacker with write access to the audit database cannot also rewrite (for example the OS
@@ -291,30 +292,40 @@ impl AuditLoggerBuilder {
                 observed_seq: head.tip.0,
             });
         }
-        let stored_hash = if head.tip.0 == expected.seq {
-            Some(head.tip.1)
-        } else if head.checkpoint_tip.0 == expected.seq {
-            Some(head.checkpoint_tip.1)
-        } else if expected.seq > head.checkpoint_tip.0 {
-            let found =
-                store.list_entries_range(self.log_id, expected.seq, expected.seq, false, 1)?;
-            let entry = found.first().ok_or_else(|| {
-                LogatoError::ChainIntegrityViolation(format!(
-                    "anchored entry {} is missing from the stored chain",
-                    expected.seq
-                ))
-            })?;
-            verify_stored(entry, self.log_id, |role, kid| self.resolve_key(role, kid))?;
-            Some(entry.entry_hash)
-        } else {
-            // Already compacted behind the signed checkpoint; nothing left to compare.
-            None
+        let differs = |seq| {
+            LogatoError::ChainIntegrityViolation(format!(
+                "the stored chain does not continue from the anchor at entry {seq}"
+            ))
         };
-        if stored_hash.is_some_and(|h| !same(&h, &expected.hash)) {
-            return Err(LogatoError::ChainIntegrityViolation(format!(
-                "stored chain differs from the anchor at seq {}",
-                expected.seq
-            )));
+        // Every entry from the anchor to the newest must link to the one before it. One genuine entry in
+        // another chain would prove nothing. An anchor behind the signed checkpoint can no longer be
+        // compared, so then the checkpoint is where the chain starts.
+        let (mut next, mut hash) = (expected.seq, expected.hash);
+        if expected.seq <= head.checkpoint_tip.0 {
+            if expected.seq == head.checkpoint_tip.0 && !same(&head.checkpoint_tip.1, &hash) {
+                return Err(differs(expected.seq));
+            }
+            (next, hash) = (
+                head.checkpoint_tip.0.saturating_add(1),
+                head.checkpoint_tip.1,
+            );
+        }
+        while next <= head.tip.0 {
+            let page = store.list_entries_range(self.log_id, next, head.tip.0, false, 256)?;
+            if page.is_empty() {
+                return Err(differs(next));
+            }
+            for entry in page {
+                verify_stored(&entry, self.log_id, |role, kid| self.resolve_key(role, kid))?;
+                let anchored = entry.seq == expected.seq && same(&entry.entry_hash, &hash);
+                if entry.seq != next || !(anchored || same(&entry.prev_hash, &hash)) {
+                    return Err(differs(next));
+                }
+                (next, hash) = (next.saturating_add(1), entry.entry_hash);
+            }
+        }
+        if !same(&hash, &head.tip.1) {
+            return Err(differs(head.tip.0));
         }
         self.initial_tip = (head.tip.0, head.tip.1, head.tip_timestamp_ms);
         Ok(self)

@@ -290,10 +290,11 @@ fn bytes<const N: usize>(row: &Row, column: usize) -> Result<[u8; N], Failure> {
         .map_err(|_| Failure::Refused(LogatoError::InvalidEncoding))
 }
 
-fn entries(rows: &[Row]) -> Result<Vec<SignedAuditEntry>, Failure> {
+fn entries(log_id: LogId, rows: &[Row]) -> Result<Vec<SignedAuditEntry>, Failure> {
     rows.iter()
         .map(|row| {
             Ok(SignedAuditEntry::from_row(
+                log_id,
                 row.try_get(0)?,
                 row.try_get(1)?,
             )?)
@@ -422,19 +423,22 @@ impl HotAuditStore for PostgresAuditSink {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let order = if descending { "DESC" } else { "ASC" };
         self.run(|client| {
-            entries(&client.query_typed(
-                &format!(
-                    "SELECT seq, entry_blob FROM logato_audit_entries
+            entries(
+                log_id,
+                &client.query_typed(
+                    &format!(
+                        "SELECT seq, entry_blob FROM logato_audit_entries
                      WHERE log_id = $1 AND seq BETWEEN $2 AND $3
                      ORDER BY seq {order} LIMIT $4"
-                ),
-                &[
-                    (&log_id.as_bytes().as_slice(), Type::BYTEA),
-                    (&from, Type::INT8),
-                    (&to, Type::INT8),
-                    (&limit, Type::INT8),
-                ],
-            )?)
+                    ),
+                    &[
+                        (&log_id.as_bytes().as_slice(), Type::BYTEA),
+                        (&from, Type::INT8),
+                        (&to, Type::INT8),
+                        (&limit, Type::INT8),
+                    ],
+                )?,
+            )
         })
     }
 

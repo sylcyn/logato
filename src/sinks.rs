@@ -655,7 +655,6 @@ pub mod sqlite {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use rusqlite::config::DbConfig;
     use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, TransactionBehavior, params};
 
     use crate::crypto::hash;
@@ -739,10 +738,25 @@ CREATE TABLE logato_pruned_ranges (
     }
 
     /// Reads the columns `seq` and `entry_blob`.
-    fn entry(row: &Row<'_>) -> Result<SignedAuditEntry, LogatoError> {
+    fn entry(log_id: LogId, row: &Row<'_>) -> Result<SignedAuditEntry, LogatoError> {
         let seq = row.get(0).map_err(map_err)?;
         let blob: Vec<u8> = row.get(1).map_err(map_err)?;
-        SignedAuditEntry::from_row(seq, &blob)
+        SignedAuditEntry::from_row(log_id, seq, &blob)
+    }
+
+    fn create_tables(conn: &Connection) -> rusqlite::Result<()> {
+        conn.execute_batch("CREATE TABLE logato_schema (checksum BLOB NOT NULL);")?;
+        conn.execute_batch(SCHEMA)
+    }
+
+    /// Everything in the database that names the log's tables: the tables themselves, and indexes, views
+    /// and triggers that were added. The SQL decides what these do, so their other columns do not count.
+    fn definitions(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+        conn.prepare(
+            "SELECT sql FROM sqlite_schema WHERE instr(lower(sql), 'logato_') > 0 ORDER BY sql",
+        )?
+        .query_map([], |row| row.get(0))?
+        .collect()
     }
 
     fn prepare(conn: &mut Connection) -> Result<(), LogatoError> {
@@ -751,30 +765,35 @@ CREATE TABLE logato_pruned_ranges (
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_err)?;
-        tx.execute_batch("CREATE TABLE IF NOT EXISTS logato_schema (checksum BLOB NOT NULL);")
-            .map_err(map_err)?;
         let checksum = hash(SCHEMA.as_bytes());
-        let existing: Option<Vec<u8>> = tx
-            .query_row("SELECT checksum FROM logato_schema", [], |row| row.get(0))
-            .optional()
+        let found = definitions(&tx).map_err(map_err)?;
+        if found.is_empty() {
+            create_tables(&tx).map_err(map_err)?;
+            tx.execute(
+                "INSERT INTO logato_schema (checksum) VALUES (?1)",
+                params![checksum.as_slice()],
+            )
             .map_err(map_err)?;
-        match existing {
-            Some(found) if found == checksum => {}
-            Some(_) => {
-                return Err(LogatoError::Storage(
-                    "this database was made by a different version of logato".to_owned(),
-                ));
-            }
-            None => {
-                tx.execute_batch(SCHEMA).map_err(map_err)?;
-                tx.execute(
-                    "INSERT INTO logato_schema (checksum) VALUES (?1)",
-                    params![checksum.as_slice()],
-                )
-                .map_err(map_err)?;
-            }
+            return tx.commit().map_err(map_err);
         }
-        tx.commit().map_err(map_err)
+        // An index, view, trigger or constraint that somebody added could hide or delete entries, so look
+        // before the first use of a table.
+        let fresh = Connection::open_in_memory().map_err(map_err)?;
+        create_tables(&fresh).map_err(map_err)?;
+        let unchanged = found == definitions(&fresh).map_err(map_err)?;
+        let same_version = || {
+            tx.query_row("SELECT checksum FROM logato_schema", [], |row| row.get(0))
+                .optional()
+                .map(|found: Option<Vec<u8>>| found.is_some_and(|found| found == checksum))
+        };
+        if unchanged && same_version().map_err(map_err)? {
+            return Ok(());
+        }
+        Err(LogatoError::Storage(
+            "this database was made by a different version of logato, or something was added to its \
+             tables"
+                .to_owned(),
+        ))
     }
 
     #[allow(clippy::needless_pass_by_value)]
@@ -844,9 +863,6 @@ CREATE TABLE logato_pruned_ranges (
             })?;
             let mut conn = Connection::open(path).map_err(map_err)?;
             conn.busy_timeout(BUSY_TIMEOUT).map_err(map_err)?;
-            // The log has no triggers. One that was added to the file could delete what is written.
-            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)
-                .map_err(map_err)?;
             configure(&conn)?;
             prepare(&mut conn)?;
             Ok(Self {
@@ -864,6 +880,8 @@ CREATE TABLE logato_pruned_ranges (
         }
 
         /// Keeps the log in a database that the application already has open.
+        ///
+        /// Do not add indexes, views or triggers that name the log's tables: the log then refuses to open.
         ///
         /// Turns on `secure_delete` for the connection and leaves its other settings alone. For
         /// entries to survive a power failure, the application must use `synchronous = FULL`, and
@@ -947,7 +965,7 @@ CREATE TABLE logato_pruned_ranges (
                      WHERE log_id = ?1
                      ORDER BY seq DESC LIMIT 1",
                     params![log_id.as_bytes().as_slice()],
-                    |row| Ok(entry(row)),
+                    |row| Ok(entry(log_id, row)),
                 )
                 .optional()
                 .map_err(map_err)?;
@@ -962,22 +980,8 @@ CREATE TABLE logato_pruned_ranges (
         }
 
         fn list_entries(&self, log_id: LogId) -> Result<Vec<SignedAuditEntry>, LogatoError> {
-            let conn = self.lock()?;
-            let mut stmt = conn
-                .prepare(
-                    "SELECT seq, entry_blob FROM logato_audit_entries
-                     WHERE log_id = ?1
-                     ORDER BY seq ASC",
-                )
-                .map_err(map_err)?;
-            let mut rows = stmt
-                .query(params![log_id.as_bytes().as_slice()])
-                .map_err(map_err)?;
-            let mut out = Vec::new();
-            while let Some(row) = rows.next().map_err(map_err)? {
-                out.push(entry(row)?);
-            }
-            Ok(out)
+            // The same query as a search, so that checking the log checks what a search reads.
+            self.list_entries_range(log_id, 0, u64::MAX, false, usize::MAX)
         }
 
         fn delete_entries_up_to(
@@ -1148,7 +1152,7 @@ CREATE TABLE logato_pruned_ranges (
                 .map_err(map_err)?;
             let mut out = Vec::new();
             while let Some(row) = rows.next().map_err(map_err)? {
-                out.push(entry(row)?);
+                out.push(entry(log_id, row)?);
             }
             Ok(out)
         }
