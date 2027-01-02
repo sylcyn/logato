@@ -63,6 +63,23 @@ let log = Logato::open("data/audit.db", "my-app", Keys::from_bytes(&saved)?)?;
 
 Without the keys the log cannot be read or continued. There is no recovery.
 
+#### Replace the keys
+
+If someone else may have seen the keys, continue the log with new ones. Save the new keys as well as the
+old ones, and give both to every later start:
+
+```rust
+let keys = Keys::from_bytes(&new)?.with_previous(&Keys::from_bytes(&old)?);
+let log = Logato::open("data/audit.db", "my-app", keys)?;
+log.notice("keys.replaced")?;
+save_elsewhere(log.anchor()?);
+```
+
+Older entries stay readable, and `verify` still checks them. It reports an entry with old keys that comes
+after one with new keys. Only the [anchor](#notice-missing-entries) shows whether someone with the old keys
+removed the new entries and went on from before. What the old keys encrypted stays readable to whoever has
+them.
+
 ### Notice missing entries
 
 `verify` finds entries that were changed, reordered or removed from the middle. If the *newest*
@@ -220,7 +237,8 @@ logger.info("worker.started")?;
 ```
 
 - **Other signers.** `with_trusted_signer` lets a person sign their own entries with `log_signed_by`.
-  After you replace the logger's own key, add the old one with `with_previous_authority`.
+  After you replace the logger's own key, add the old one with `with_previous_authority`. To search older
+  entries, add their encryption key with `with_older_decryption_keys`.
 - **Failures.** Sinks that store entries are written first. If none of them keeps an entry, it was not
   recorded and you get the error. `PartialWrite` means that some sinks missed it.
 - **Restarting.** To continue a log that is already in a store, call `resume_from(&store)` before

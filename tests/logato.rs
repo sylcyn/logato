@@ -1015,3 +1015,66 @@ fn an_anchor_is_not_met_by_an_edited_entry() -> Result<(), Box<dyn std::error::E
     Logato::open_at(&real, "app", keys, anchor)?;
     Ok(())
 }
+
+#[test]
+fn replaced_keys_still_read_the_past_but_cannot_continue_the_log() -> Result<(), LogatoError> {
+    let folder = Folder::new("replaced-keys");
+    let (first, second, third) = (Keys::generate()?, Keys::generate()?, Keys::generate()?);
+    let record = |keys: Keys, what: &str| -> Result<_, LogatoError> {
+        let log = Logato::open(folder.db(), "app", keys)?;
+        log.info(what)?;
+        log.anchor()
+    };
+    record(first.clone(), "one")?;
+    record(first.clone(), "two")?;
+    assert!(Logato::open(folder.db(), "app", second.clone()).is_err());
+    let second = second.with_previous(&first);
+    record(second.clone(), "three")?;
+    let keys = third.with_previous(&second);
+    let anchor = record(keys.clone(), "four")?;
+
+    let log = Logato::open_at(folder.db(), "app", keys.clone(), anchor)?;
+    let actions = |log: &Logato| -> Result<Vec<_>, LogatoError> {
+        let found = log.query().to_vec()?.into_iter();
+        Ok(found.filter_map(|r| Some(r.event?.action)).collect())
+    };
+    assert_eq!(actions(&log)?, ["one", "two", "three", "four"]);
+    assert_eq!(log.query().where_action_prefix("t").count()?, 2);
+    assert_eq!(log.verify()?.tip_seq, 4);
+    // The saved bytes are those of the new keys alone.
+    let alone = Keys::from_bytes(&keys.to_bytes())?;
+    assert!(Logato::open(folder.db(), "app", alone).is_err());
+    drop(log);
+
+    // Someone with the old keys goes on with the log.
+    let thief = first.with_previous(&keys);
+    record(thief, "forged")?;
+    let log = Logato::open(folder.db(), "app", keys)?;
+    log.info("five")?;
+    assert!(matches!(
+        log.verify(),
+        Err(LogatoError::ChainIntegrityViolation(message)) if message.contains("entry 5")
+    ));
+    Ok(())
+}
+
+#[test]
+fn an_archive_from_before_the_keys_were_replaced_still_counts() -> Result<(), LogatoError> {
+    let folder = Folder::new("replaced-archive");
+    let (old, new) = (Keys::generate()?, Keys::generate()?);
+    let archive = folder.0.join("archive");
+    let policy = || RetentionPolicy::builder().min_hot_age_days(0).build();
+    let keys = new.with_previous(&old);
+    for (keys, what) in [(old, "old"), (keys.clone(), "new"), (keys, "newer")] {
+        let log = Logato::open(folder.db(), "app", keys)?;
+        log.info(what)?;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        log.info(what)?;
+        let report = log.compact(&archive, policy())?;
+        assert!(report.bundled_entries > 0);
+        assert!(report.rejected_bundles.is_empty() && report.unreadable_bundles == 0);
+        assert_eq!(report.cold_continuity_error, None);
+        log.verify()?;
+    }
+    Ok(())
+}

@@ -75,6 +75,7 @@ pub struct AuditQuery<'a, H: HotAuditStore> {
     until_ms: Option<u64>,
     since_seq: Option<u64>,
     decryption_key: Option<&'a EncryptionKey>,
+    older_keys: &'a [EncryptionKey],
     action_prefix: Option<String>,
     actor_user: Option<UserId>,
     trace_id: Option<TraceId>,
@@ -98,6 +99,7 @@ impl<'a, H: HotAuditStore> AuditQuery<'a, H> {
             until_ms: None,
             since_seq: None,
             decryption_key: None,
+            older_keys: &[],
             action_prefix: None,
             actor_user: None,
             trace_id: None,
@@ -169,6 +171,22 @@ impl<'a, H: HotAuditStore> AuditQuery<'a, H> {
     pub const fn with_decryption_key(mut self, key: &'a EncryptionKey) -> Self {
         self.decryption_key = Some(key);
         self
+    }
+
+    /// Also opens entries that were encrypted with one of `keys`, for a log whose key was replaced.
+    /// Without this, they are left out and counted in [`AuditQueryResult::skipped_unreadable`].
+    #[must_use]
+    pub const fn with_older_decryption_keys(mut self, keys: &'a [EncryptionKey]) -> Self {
+        self.older_keys = keys;
+        self
+    }
+
+    /// The key that `entry` names, or else the main one.
+    fn key_for(&self, entry: &SignedAuditEntry) -> Option<&'a EncryptionKey> {
+        let mut older = self.older_keys.iter();
+        older
+            .find(|key| entry.payload_bytes.starts_with(key.key_id().as_bytes()))
+            .or(self.decryption_key)
     }
 
     /// Filters entries whose decoded `action` starts with `prefix` (e.g., `"auth."`).
@@ -245,8 +263,9 @@ impl<'a, H: HotAuditStore> AuditQuery<'a, H> {
         }
 
         let has_event_filter = self.has_event_filter();
-        let event = if has_event_filter || self.decryption_key.is_some() {
-            match entry.open_event(self.decryption_key) {
+        let key = self.key_for(&entry);
+        let event = if has_event_filter || key.is_some() {
+            match entry.open_event(key) {
                 Ok(ev) => Some(ev),
                 Err(LogatoError::Config(_)) if !has_event_filter => None,
                 // An event filter over encrypted entries without a key is a caller mistake.

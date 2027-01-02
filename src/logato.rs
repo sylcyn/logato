@@ -14,7 +14,7 @@ use crate::domain::{
 };
 use crate::error::LogatoError;
 use crate::id::{DeviceId, LogId, UserId};
-use crate::logger::{AuditLogger, open_plaintext_file};
+use crate::logger::{AuditLogger, AuditLoggerBuilder, open_plaintext_file};
 use crate::query::AuditQuery;
 use crate::retention::{RetentionPolicy, RetentionReport};
 use crate::settings::{Settings, SettingsLimits};
@@ -30,6 +30,9 @@ use crate::trace::AuditTrace;
 pub struct Keys {
     signing: SigningKey,
     encryption: EncryptionKey,
+    /// Of replaced keys, newest first.
+    previous_signers: Vec<VerifyingKey>,
+    previous_encryption: Vec<EncryptionKey>,
 }
 
 impl Keys {
@@ -38,10 +41,41 @@ impl Keys {
         Ok(Self {
             signing: SigningKey::generate()?,
             encryption: EncryptionKey::generate()?,
+            previous_signers: Vec::new(),
+            previous_encryption: Vec::new(),
         })
     }
 
+    /// Continues a log that was written with `old`. New entries use the new keys, and the older ones can
+    /// still be read and checked. To replace keys more than once, chain the calls or give `old` its own
+    /// predecessor.
+    ///
+    /// ```
+    /// # use logato::{Keys, Logato, LogatoError};
+    /// # fn main() -> Result<(), LogatoError> {
+    /// # let old = Keys::generate()?;
+    /// let keys = Keys::generate()?.with_previous(&old);
+    /// let log = Logato::in_memory("my-app", keys)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Save a new [`Logato::anchor`] after the first new entry. Whoever has the old keys could otherwise
+    /// remove the new entries and continue the log from before the change.
+    #[must_use]
+    pub fn with_previous(mut self, old: &Self) -> Self {
+        self.previous_signers.push(old.verifying_key());
+        self.previous_signers.extend(&old.previous_signers);
+        self.previous_encryption.push(old.encryption.clone());
+        self.previous_encryption
+            .extend_from_slice(&old.previous_encryption);
+        self
+    }
+
     /// The secret bytes to keep. They are wiped from memory when dropped.
+    ///
+    /// They leave out the keys given to [`Self::with_previous`]. Keep the bytes of those too, for as long
+    /// as the log or its archives have entries from that time.
     pub fn to_bytes(&self) -> Zeroizing<[u8; 64]> {
         let mut out = Zeroizing::new([0u8; 64]);
         out[..32].copy_from_slice(self.signing.seed());
@@ -60,6 +94,8 @@ impl Keys {
         Ok(Self {
             signing: SigningKey::from_seed(*signing)?,
             encryption: EncryptionKey::from_bytes(*encryption),
+            previous_signers: Vec::new(),
+            previous_encryption: Vec::new(),
         })
     }
 
@@ -152,6 +188,8 @@ impl Logato {
             .minimum_severity(minimum)
             .encrypted_with(keys.encryption.clone())
             .write_to(store.clone());
+        let previous = keys.previous_signers.iter().copied();
+        let builder = previous.fold(builder, AuditLoggerBuilder::with_previous_authority);
         let builder = match anchor {
             Some(anchor) => builder.resume_with_anchor(&*store, anchor)?,
             None => builder.resume_from(&*store)?,
@@ -237,23 +275,40 @@ impl Logato {
     /// A search does not check entries, [`Self::verify`] does. Archived entries are searched only
     /// with [`AuditQuery::with_cold_bundles`].
     pub fn query(&self) -> AuditQuery<'_, SqliteAuditSink> {
-        AuditQuery::new(&*self.store, self.log).with_decryption_key(&self.keys.encryption)
+        AuditQuery::new(&*self.store, self.log)
+            .with_decryption_key(&self.keys.encryption)
+            .with_older_decryption_keys(&self.keys.previous_encryption)
     }
 
     /// Checks every entry in the database: its content, signature and place in the chain, and
     /// that the log still reaches the newest entry this process wrote or found.
+    ///
+    /// After an entry with new keys, an entry with keys from before is an error, see
+    /// [`Keys::with_previous`].
     ///
     /// Archived entries are not checked here. [`Self::compact`] checks the archive and reports
     /// what it finds.
     pub fn verify(&self) -> Result<AuditChainTip, LogatoError> {
         let _steady = self.logger.pause_compaction();
         let head = self.anchor()?;
-        let own = self.keys.verifying_key();
+        // Newest first.
+        let mut signers = vec![self.keys.verifying_key()];
+        signers.extend(&self.keys.previous_signers);
+        let age = |id| signers.iter().position(|signer| signer.key_id() == id);
         let entries = self.store.list_entries(self.log)?;
         let checkpoint = self.store.latest_checkpoint(self.log)?;
         let tip = verify_audit_chain(&entries, checkpoint.as_ref(), &[], |_, id| {
-            (id == own.key_id()).then_some(own)
+            age(id).map(|at| signers[at])
         })?;
+        // Keys may have been replaced because someone else has them.
+        for pair in entries.windows(2) {
+            if age(pair[1].signer_key_id) > age(pair[0].signer_key_id) {
+                return Err(LogatoError::ChainIntegrityViolation(format!(
+                    "entry {} was signed with a key that had been replaced",
+                    pair[1].seq
+                )));
+            }
+        }
         if entries.iter().any(|e| e.log_id != self.log)
             || checkpoint.is_some_and(|cp| cp.log_id != self.log)
         {
