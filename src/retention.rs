@@ -422,29 +422,49 @@ pub fn execute_retention_with_keys<H: HotAuditStore, C: ColdBundleStore>(
     }
 
     // 4. Continuity: a missing or rejected bundle is reported rather than aborting the run.
-    //    A bundle past the checkpoint is fine if its entries are all in the database or in other
-    //    archives: an interrupted run left it, and a later run will use or remove it. Any other one
-    //    holds history that the database has lost.
-    let end_seq = checkpoint.as_ref().map_or(0, |cp| cp.end_seq);
-    let mut kept_elsewhere = hashes(up_to(&remaining, end_seq));
+    let pruned_ranges = hot.list_pruned_summaries(log_id)?;
+    report.cold_continuity_error = connected(
+        remaining,
+        &pruned_ranges,
+        checkpoint.as_ref(),
+        &hot_entries,
+        resolve,
+    )
+    .err()
+    .map(|err| err.to_string());
+
+    Ok(report)
+}
+
+/// Checks that verified `bundles` lead up to the checkpoint without a gap, and returns those that do.
+///
+/// A bundle past the checkpoint is fine if its entries are all in the database or in other archives: an
+/// interrupted run left it, and a later run will use or remove it. Any other one holds history that the
+/// database has lost.
+pub(crate) fn connected(
+    mut bundles: Vec<AuditBundle>,
+    pruned_ranges: &[PrunedRangeSummary],
+    checkpoint: Option<&AuditCheckpoint>,
+    hot_entries: &[SignedAuditEntry],
+    resolve_vk: impl Fn(SignerRole, KeyId) -> Option<VerifyingKey>,
+) -> Result<Vec<AuditBundle>, LogatoError> {
+    let end_seq = checkpoint.map_or(0, |cp| cp.end_seq);
+    let mut kept_elsewhere = hashes(up_to(&bundles, end_seq));
     kept_elsewhere.extend(hot_entries.iter().map(|e| e.entry_hash));
-    remaining.retain(|b| {
+    bundles.retain(|b| {
         b.to_seq <= end_seq
             || !b
                 .entries
                 .iter()
                 .all(|e| kept_elsewhere.contains(&e.entry_hash))
     });
-    report.cold_continuity_error = if checkpoint.is_none() && !remaining.is_empty() {
-        Some("the archive holds entries that the database does not".to_owned())
-    } else {
-        let pruned_ranges = hot.list_pruned_summaries(log_id)?;
-        verify_bundle_continuity(&remaining, &pruned_ranges, checkpoint.as_ref(), resolve)
-            .err()
-            .map(|err| err.to_string())
-    };
-
-    Ok(report)
+    if checkpoint.is_none() && !bundles.is_empty() {
+        return Err(LogatoError::ChainIntegrityViolation(
+            "the archive holds entries that the database does not".to_owned(),
+        ));
+    }
+    verify_bundle_continuity(&bundles, pruned_ranges, checkpoint, resolve_vk)?;
+    Ok(bundles)
 }
 
 #[cfg(test)]

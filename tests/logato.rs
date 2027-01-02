@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use logato::{
-    ArchiveSettings, AttrValue, AuditEvent, AuditLogger, AuditRecord, AuditSeverity, DeviceId,
-    EncryptionKey, Keys, LogId, Logato, LogatoError, RetentionPolicy, Settings, SettingsLimits,
-    SigningKey, SqliteAuditSink, TraceStatus, UserId,
+    ArchiveSettings, AttrValue, AuditBundle, AuditEvent, AuditLogger, AuditRecord, AuditSeverity,
+    DeviceId, EncryptionKey, Keys, LogId, Logato, LogatoError, RetentionPolicy, Settings,
+    SettingsLimits, SigningKey, SqliteAuditSink, TraceStatus, UserId,
 };
 
 /// A folder that is removed when the test ends.
@@ -1076,5 +1076,84 @@ fn an_archive_from_before_the_keys_were_replaced_still_counts() -> Result<(), Lo
         assert_eq!(report.cold_continuity_error, None);
         log.verify()?;
     }
+    Ok(())
+}
+
+#[test]
+fn an_archive_can_be_checked_without_changing_it() -> Result<(), LogatoError> {
+    let folder = Folder::new("check-archive");
+    let archive = folder.0.join("archive");
+    let storage = |e: std::io::Error| LogatoError::Storage(e.to_string());
+    let (old, new) = (Keys::generate()?, Keys::generate()?);
+    let files = || -> Result<Vec<_>, LogatoError> {
+        let mut files = Vec::new();
+        for file in std::fs::read_dir(&archive).map_err(storage)? {
+            let path = file.map_err(storage)?.path();
+            files.push((std::fs::read(&path).map_err(storage)?, path));
+        }
+        files.sort();
+        Ok(files)
+    };
+    let log = Logato::open(folder.db(), "app", old.clone())?;
+    log.info("one")?;
+    assert!(log.verify_archive(&archive).is_err());
+    assert!(!archive.exists());
+    // Each run makes one file.
+    for next in ["two", "three", "four"] {
+        log.compact(&archive, old_entries_leave_at_once())?;
+        log.info(next)?;
+    }
+    drop(log);
+    let log = Logato::open(folder.db(), "app", new.with_previous(&old))?;
+    log.info("five")?;
+    let before = files()?;
+    assert_eq!(before.len(), 3);
+    assert_eq!(log.verify_archive(&archive)?, Some(1));
+    assert_eq!((files()?, log.query().count()?), (before.clone(), 2));
+
+    // Which entry a file holds.
+    let first = |path: &Path| -> Result<u64, LogatoError> {
+        Ok(AuditBundle::from_canonical_bytes(&std::fs::read(path).map_err(storage)?)?.from_seq)
+    };
+    for (bytes, path) in &before {
+        let seq = first(path)?;
+        std::fs::remove_file(path).map_err(storage)?;
+        let result = log.verify_archive(&archive);
+        // Without the oldest it looks as if that one had expired.
+        assert!(if seq == 1 {
+            matches!(result, Ok(Some(2)))
+        } else {
+            result.is_err()
+        });
+        let mut damaged = bytes.clone();
+        damaged[bytes.len() / 2] ^= 1;
+        std::fs::write(path, damaged).map_err(storage)?;
+        assert!(log.verify_archive(&archive).is_err());
+        std::fs::write(path, bytes).map_err(storage)?;
+    }
+    assert_eq!(log.verify_archive(&archive)?, Some(1));
+
+    // The same archive does not belong to a database that lost its entries.
+    let empty = Logato::open(folder.0.join("empty.db"), "app", old)?;
+    assert!(empty.verify_archive(&archive).is_err());
+    Ok(())
+}
+
+#[test]
+fn an_archived_entry_with_replaced_keys_is_found() -> Result<(), LogatoError> {
+    let folder = Folder::new("forged-archive");
+    let archive = folder.0.join("archive");
+    let (old, new) = (Keys::generate()?, Keys::generate()?);
+    let keys = new.with_previous(&old);
+    Logato::open(folder.db(), "app", keys.clone())?.info("new")?;
+    Logato::open(folder.db(), "app", old.with_previous(&keys))?.info("forged")?;
+    let log = Logato::open(folder.db(), "app", keys)?;
+    log.compact(&archive, old_entries_leave_at_once())?;
+    log.info("newer")?;
+    log.verify()?;
+    assert!(matches!(
+        log.verify_archive(&archive),
+        Err(LogatoError::ChainIntegrityViolation(message)) if message.contains("entry 2")
+    ));
     Ok(())
 }

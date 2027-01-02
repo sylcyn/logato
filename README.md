@@ -75,6 +75,8 @@ log.notice("keys.replaced")?;
 save_elsewhere(log.anchor()?);
 ```
 
+After another change, add the newest of the old keys first: `.with_previous(&second).with_previous(&first)`.
+
 Older entries stay readable, and `verify` still checks them. It reports an entry with old keys that comes
 after one with new keys. Only the [anchor](#notice-missing-entries) shows whether someone with the old keys
 removed the new entries and went on from before. What the old keys encrypted stays readable to whoever has
@@ -140,6 +142,13 @@ Check the report each time. `rejected_bundles` and `unreadable_bundles` show dam
 are never deleted. `cold_continuity_error` shows a missing archive, or a database that was restored
 from an old backup. It cannot show that the oldest archives are missing, even if that is all of them:
 they look the same as expired ones.
+
+To check the archive without changing it, use `verify_archive`. It also runs `verify`, fails if anything is
+damaged or missing in between, and returns the number of the oldest entry that is still archived:
+
+```rust
+let oldest = log.verify_archive("data/archive")?;
+```
 
 Ages come from the clock. If it is far ahead, entries are archived and later deleted too early.
 

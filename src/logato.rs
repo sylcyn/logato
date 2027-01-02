@@ -9,18 +9,47 @@ use zeroize::Zeroizing;
 
 use crate::crypto::{EncryptionKey, SigningKey, VerifyingKey};
 use crate::domain::{
-    AttrValue, AuditChainTip, AuditEvent, AuditSeverity, ChainAnchor, shorthands,
-    verify_audit_chain, verify_no_rollback,
+    AttrValue, AuditChainTip, AuditCheckpoint, AuditEvent, AuditSeverity, ChainAnchor,
+    SignedAuditEntry, shorthands, verify_audit_chain, verify_no_rollback,
 };
 use crate::error::LogatoError;
 use crate::id::{DeviceId, LogId, UserId};
 use crate::logger::{AuditLogger, AuditLoggerBuilder, open_plaintext_file};
 use crate::query::AuditQuery;
-use crate::retention::{RetentionPolicy, RetentionReport};
+use crate::retention::{RetentionPolicy, RetentionReport, connected, load_verified_bundles};
 use crate::settings::{Settings, SettingsLimits};
 use crate::sinks::sqlite::SqliteAuditSink;
 use crate::sinks::{FileColdBundleStore, HotAuditStore};
 use crate::trace::AuditTrace;
+
+type Checked = (
+    AuditChainTip,
+    Vec<SignedAuditEntry>,
+    Option<AuditCheckpoint>,
+);
+
+/// Refuses an entry with replaced keys after one with newer keys. Keys may have been replaced because
+/// someone else has them. `signers` starts with the newest.
+fn in_order<'a>(
+    signers: &[VerifyingKey],
+    entries: impl IntoIterator<Item = &'a SignedAuditEntry>,
+) -> Result<(), LogatoError> {
+    let mut newest = signers.len();
+    for entry in entries {
+        let age = signers
+            .iter()
+            .position(|key| key.key_id() == entry.signer_key_id);
+        let age = age.unwrap_or(signers.len());
+        if age > newest {
+            return Err(LogatoError::ChainIntegrityViolation(format!(
+                "entry {} was signed with a key that had been replaced",
+                entry.seq
+            )));
+        }
+        newest = age;
+    }
+    Ok(())
+}
 
 /// The two secrets of a log: one signs entries, the other encrypts them.
 ///
@@ -47,8 +76,8 @@ impl Keys {
     }
 
     /// Continues a log that was written with `old`. New entries use the new keys, and the older ones can
-    /// still be read and checked. To replace keys more than once, chain the calls or give `old` its own
-    /// predecessor.
+    /// still be read and checked. To replace keys more than once, chain the calls with the newest of the
+    /// old keys first, or give `old` its own predecessor. In another order, [`Logato::verify`] fails.
     ///
     /// ```
     /// # use logato::{Keys, Logato, LogatoError};
@@ -286,38 +315,78 @@ impl Logato {
     /// After an entry with new keys, an entry with keys from before is an error, see
     /// [`Keys::with_previous`].
     ///
-    /// Archived entries are not checked here. [`Self::compact`] checks the archive and reports
-    /// what it finds.
+    /// Archived entries are not checked here, see [`Self::verify_archive`].
     pub fn verify(&self) -> Result<AuditChainTip, LogatoError> {
         let _steady = self.logger.pause_compaction();
-        let head = self.anchor()?;
-        // Newest first.
+        self.check().map(|(tip, ..)| tip)
+    }
+
+    /// Checks the database as [`Self::verify`] does and then every archive file in `folder`: its
+    /// signature, its entries, and that no file is missing between the oldest one and the database. It
+    /// changes nothing. A `folder` that does not exist is an error.
+    ///
+    /// Returns the number of the oldest archived entry, or `None` if nothing is archived. Compare it with
+    /// what you expect: missing oldest archives look the same as expired ones, even if that is all of
+    /// them.
+    pub fn verify_archive(&self, folder: impl AsRef<Path>) -> Result<Option<u64>, LogatoError> {
+        let folder = folder.as_ref();
+        if !folder.is_dir() {
+            return Err(LogatoError::Storage(format!(
+                "there is no archive in {}",
+                folder.display()
+            )));
+        }
+        let _steady = self.logger.pause_compaction();
+        let (_, entries, checkpoint) = self.check()?;
+        let signers = self.signers();
+        let resolve = |_, id| signers.iter().copied().find(|key| key.key_id() == id);
+        let cold = FileColdBundleStore::open_dir(folder)?;
+        let found = load_verified_bundles(&cold, self.log, resolve)?;
+        let damaged = found.rejected.len() + found.unreadable;
+        if damaged > 0 {
+            return Err(LogatoError::ChainIntegrityViolation(format!(
+                "{damaged} archive files are damaged or were signed with another key"
+            )));
+        }
+        let pruned = self.store.list_pruned_summaries(self.log)?;
+        let bundles = connected(
+            found.bundles,
+            &pruned,
+            checkpoint.as_ref(),
+            &entries,
+            resolve,
+        )?;
+        let archived = bundles.iter().flat_map(|bundle| &bundle.entries);
+        in_order(&signers, archived.chain(&entries))?;
+        Ok(bundles.first().map(|bundle| bundle.from_seq))
+    }
+
+    /// The signing keys, newest first.
+    fn signers(&self) -> Vec<VerifyingKey> {
         let mut signers = vec![self.keys.verifying_key()];
         signers.extend(&self.keys.previous_signers);
-        let age = |id| signers.iter().position(|signer| signer.key_id() == id);
+        signers
+    }
+
+    /// Checks the database and returns what is in it. Call it while compaction is paused.
+    fn check(&self) -> Result<Checked, LogatoError> {
+        let head = self.anchor()?;
+        let signers = self.signers();
         let entries = self.store.list_entries(self.log)?;
         let checkpoint = self.store.latest_checkpoint(self.log)?;
         let tip = verify_audit_chain(&entries, checkpoint.as_ref(), &[], |_, id| {
-            age(id).map(|at| signers[at])
+            signers.iter().copied().find(|key| key.key_id() == id)
         })?;
-        // Keys may have been replaced because someone else has them.
-        for pair in entries.windows(2) {
-            if age(pair[1].signer_key_id) > age(pair[0].signer_key_id) {
-                return Err(LogatoError::ChainIntegrityViolation(format!(
-                    "entry {} was signed with a key that had been replaced",
-                    pair[1].seq
-                )));
-            }
-        }
+        in_order(&signers, &entries)?;
         if entries.iter().any(|e| e.log_id != self.log)
-            || checkpoint.is_some_and(|cp| cp.log_id != self.log)
+            || checkpoint.as_ref().is_some_and(|cp| cp.log_id != self.log)
         {
             return Err(LogatoError::ChainIntegrityViolation(
                 "the database holds an entry of another log".to_owned(),
             ));
         }
         verify_no_rollback(head.seq, head.hash, &entries, tip)?;
-        Ok(tip)
+        Ok((tip, entries, checkpoint))
     }
 
     /// The newest entry's number and hash. Keep it away from the database to notice if the
